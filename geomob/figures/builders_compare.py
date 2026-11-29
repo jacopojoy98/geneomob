@@ -89,6 +89,17 @@ def fig_by_dataset(down):
                 if task == "anomaly":
                     ax.axhline(0.5, color="0.4", lw=0.7, ls=":")
                     ax.set_ylim(0, 1.08)
+                else:   # the references a reviewer asks for (refitted per run)
+                    head = TASK_METRICS[task][0]
+                    base = d["tasks"][task].get("baselines") or {}
+                    for bi, (bname, b) in enumerate(base.items()):
+                        v = b.get(head) if isinstance(b, dict) else b
+                        if isinstance(v, (int, float)) and np.isfinite(v):
+                            ax.axhline(v, color="0.4", lw=0.8, zorder=0,
+                                       ls=["--", ":", "-."][bi % 3])
+                            ax.annotate(shorten(bname, 26), (len(keys) - 0.55, v),
+                                        fontsize=4.6, color="0.3", ha="right",
+                                        va="bottom")
                 ax.set_xticks(x)
                 ax.set_xticklabels([shorten(d["encoders"][k], 16) for k in keys],
                                    rotation=25, ha="right", fontsize=5.5)

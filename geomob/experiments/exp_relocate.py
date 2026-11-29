@@ -205,6 +205,9 @@ class SimilarityTask:
         from .exp_similarity import evaluate
         return evaluate(model, tok, moved, self.cfg["device"])
 
+    def wrap(self, tok):
+        return tok
+
 
 class _Supervised:
     """Shared by ETA and mode: standardise tokens, train a head, predict."""
@@ -212,10 +215,15 @@ class _Supervised:
     def __init__(self, cfg):
         self.cfg = cfg
 
+    def wrap(self, tok):
+        """The tokenizer this task actually feeds to its model."""
+        return tok
+
     def fit(self, tok, kind, seed):
         import torch
         from . import exp_downstream as D
         c = self.cfg
+        tok = self.wrap(tok)
         S = D.Standardiser().fit([tok(t) for t in self.train],
                                  getattr(tok, "raw_cols", None))
         X = S([tok(t) for t in self.train])
@@ -228,6 +236,7 @@ class _Supervised:
     def score(self, state, tok, moved):
         from . import exp_downstream as D
         model, S = state
+        tok = self.wrap(tok)
         out = D._apply(model, S([tok(t) for t in moved]), self.cfg["device"])
         return self.metrics(out)
 
@@ -235,33 +244,37 @@ class _Supervised:
 class EtaTask(_Supervised):
     name, metric, higher, out_dim = "eta", "MAE", False, 1
 
-    def prepare(self, trajs):
+    def opt(self, key):
+        """A travel-time option from the run's cfg, else downstream's default."""
         import inspect
         from . import exp_downstream as D
-        sig = inspect.signature(D.run).parameters
-        step = self.cfg.get("eta_step_m") or sig["eta_step_m"].default
-        mx = self.cfg.get("eta_max_min") or sig["eta_max_min"].default
-        items = []
-        for t in trajs:
-            dur = (t.t[-1] - t.t[0]) * 60.0
-            if not (0.5 <= dur <= mx):
-                continue
-            r = D.resample_by_distance(t, step)
-            if r is not None:
-                items.append((r[0], dur))
+        v = self.cfg.get(key)
+        return inspect.signature(D.run).parameters[key].default if v is None else v
+
+    def prepare(self, trajs):
+        from . import exp_downstream as D
+        items = D.eta_items(trajs, self.opt("eta_step_m"), self.opt("eta_max_min"),
+                            self.opt("eta_split_stops_min"), self.opt("eta_stop_radius_m"))
         if len(items) < 50:
             raise ValueError(f"only {len(items)} usable paths for travel time")
-        if np.std([it[1] for it in items]) < 1e-3:
+        if np.std([it[2] for it in items]) < 1e-3:
             raise ValueError("every trip has the same duration "
-                             f"({items[0][1]:.2f} min): nothing to estimate")
+                             f"({items[0][2]:.2f} min): nothing to estimate")
         tr, te = D._split_indices(items, seed=0)
         te = te[:self.cfg["n_test"]]
         self.train, self.test = [items[i][0] for i in tr], [items[i][0] for i in te]
-        ytr = np.array([items[i][1] for i in tr])
-        self.y_test = np.array([items[i][1] for i in te])
+        ytr = np.array([items[i][2] for i in tr])
+        self.y_test = np.array([items[i][2] for i in te])
         self.mu, self.sd = float(ytr.mean()), float(ytr.std() + 1e-6)
         self.y_train_t = ((ytr - self.mu) / self.sd).astype(np.float32)
+        # what a model must beat: the mean, and a line on length + departure
+        self.baselines = D.eta_baselines([items[i] for i in tr], [items[i] for i in te])
+        self.items_train = [items[i] for i in tr]
         return self
+
+    def wrap(self, tok):
+        from . import exp_downstream as D
+        return D.with_length(tok, {"eta_length_feature": self.opt("eta_length_feature")})
 
     def loss(self, out, y):
         import torch.nn.functional as F
@@ -412,9 +425,12 @@ def run(datasets=("tdrive", "porto", "roma", "ais", "geolife"), paths=None,
         angles=(0.0, 15.0, 30.0, 45.0, 60.0, 90.0),
         shifts_km=(0.0, 1.0, 10.0, 100.0, 1000.0),
         n_train=None, n_test=2000, max_traj=20000, epochs=5, bs=128, lr=1e-3,
-        seeds=(0,), device="cpu", out=None):
+        seeds=(0,), device="cpu", out=None, eta_length_feature=True,
+        eta_split_stops_min=5.0, eta_stop_radius_m=100.0):
     cfg = dict(epochs=epochs, bs=bs, lr=lr, device=device, n_train=n_train,
-               n_test=n_test)
+               n_test=n_test, eta_length_feature=bool(eta_length_feature),
+               eta_split_stops_min=float(eta_split_stops_min or 0.0),
+               eta_stop_radius_m=float(eta_stop_radius_m))
     sweeps = {"latitude": tuple(latitudes), "rotation": tuple(angles),
               "translation": tuple(shifts_km)}
     sweeps = {k: v for k, v in sweeps.items() if len(v)}

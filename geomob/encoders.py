@@ -478,16 +478,22 @@ class SpeedGEO(Encoder):
 
     name = "SpeedGEO"
 
-    def __init__(self, n_scales: int = 6, lo: float = 0.05, hi: float = 60.0):
+    def __init__(self, n_scales: int = 6, lo: float = 0.05, hi: float = 60.0,
+                 step_duration: bool = True):
         self.lams = lo * (hi / lo) ** (np.arange(n_scales) /
                                        max(n_scales - 1, 1))
-        self.dim = 4 * n_scales
+        # speed first, then (optionally) the step duration, i.e. the sampling
+        # interval: a property of the recording device more than of the trip
+        self.step_duration = bool(step_duration)
+        self.n_speed = 2 * n_scales
+        self.dim = 2 * n_scales * (2 if self.step_duration else 1)
 
     def encode_speed(self, dxy: np.ndarray, dt_h: np.ndarray) -> np.ndarray:
         r = np.linalg.norm(np.asarray(dxy, dtype=np.float64), axis=1)
         dt = np.maximum(np.asarray(dt_h, dtype=np.float64) * 3600.0, 1e-6)
         out = []
-        for x in (np.log1p(r / dt), np.log1p(dt)):
+        parts = (np.log1p(r / dt), np.log1p(dt))
+        for x in parts[:2 if getattr(self, "step_duration", True) else 1]:
             a = 2 * np.pi * x[:, None] / self.lams[None, :]
             out.append(np.stack([np.sin(a), np.cos(a)], -1).reshape(len(x), -1))
         return np.concatenate(out, axis=1)

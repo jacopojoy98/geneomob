@@ -154,7 +154,8 @@ def time_encoder():
 def speed_encoder():
     from ..encoders import SpeedGEO
     e = _enc_hp()
-    return SpeedGEO(n_scales=e["speed_scales"], lo=e["speed_lo"], hi=e["speed_hi"])
+    return SpeedGEO(n_scales=e["speed_scales"], lo=e["speed_lo"], hi=e["speed_hi"],
+                    step_duration=e.get("speed_step_duration", True))
 
 
 def _default_h():

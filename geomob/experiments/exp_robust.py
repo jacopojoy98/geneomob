@@ -539,7 +539,8 @@ def run(datasets=("tdrive", "porto", "roma", "ais", "geolife"), paths=None,
         combined=("1:15", "10:30", "100:45", "1000:90"), direction_deg=0.0,
         diagnostics=False, similarity_extras="speed", ablations="none",
         n_train=None, n_test=2000, max_traj=20000, epochs=5, bs=128, lr=1e-3,
-        seeds=(0,), device="cpu", out=None,
+        seeds=(0,), device="cpu", out=None, eta_length_feature=True,
+        eta_split_stops_min=5.0, eta_stop_radius_m=100.0,
         search=False, space=None, base_config=None, search_method="grid",
         n_trials=20, search_seed=0, search_epochs=None, search_seeds=(0,),
         select_on="mean", val_frac=0.2, search_dir=None, resume=True):
@@ -566,7 +567,9 @@ def run(datasets=("tdrive", "porto", "roma", "ais", "geolife"), paths=None,
         (search_dir / "search_results.csv").unlink(missing_ok=True)
 
     cfg = dict(epochs=epochs, bs=bs, lr=lr, device=device, n_train=n_train,
-               n_test=n_test)
+               n_test=n_test, eta_length_feature=bool(eta_length_feature),
+               eta_split_stops_min=float(eta_split_stops_min or 0.0),
+               eta_stop_radius_m=float(eta_stop_radius_m))
     raw, skipped = load_available(
         datasets, paths or {},
         lambda n: ({"n": (n_train or 4 * n_test) + n_test} if n.startswith("synthetic")

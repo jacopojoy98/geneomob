@@ -5,7 +5,11 @@ A GEO token is the concatenation, in this order, of
     loc      location lattice
     radial   step length (displacement, invariant part)
     angular  heading harmonics (displacement, equivariant part)
-    speed    speed and step duration
+    speed    speed (first half of SpeedGEO)
+    duration step duration, i.e. the sampling interval (second half of
+             SpeedGEO; absent with speed_step_duration = false). Ablated on
+             its own: it mostly identifies the recording device, so "- speed"
+             and "- step duration" separate movement from device
     time     time of day / day of week
 
 An ablated tokenizer computes the FULL token exactly as usual (same frame,
@@ -26,9 +30,9 @@ from __future__ import annotations
 
 import numpy as np
 
-CHANNELS = ("loc", "radial", "angular", "speed", "time")
+CHANNELS = ("loc", "radial", "angular", "speed", "duration", "time")
 LABEL = {"loc": "location", "radial": "step length", "angular": "heading",
-         "speed": "speed", "time": "time"}
+         "speed": "speed", "duration": "step duration", "time": "time"}
 MODES = ("none", "drop", "only", "both")
 
 
@@ -38,7 +42,7 @@ def _core(tok):
     while seen < 10:
         seen += 1
         d = vars(tok)
-        if "tok" in d and isinstance(tok, Ablated):
+        if "tok" in d and (isinstance(tok, Ablated) or getattr(type(tok), "is_wrapper", False)):
             tok = d["tok"]
         elif "inner" in d and not ("disp" in d and "time" in d):
             tok = d["inner"]                    # FramedTokenizer
@@ -65,11 +69,19 @@ def channel_slices(tok):
         if disp.dim - n_inv:
             out["angular"] = (c + n_inv, c + disp.dim)
         c += disp.dim
-    for name in ("speed", "time"):
-        ch = getattr(t, name, None)
-        if ch is not None and ch.dim:
-            out[name] = (c, c + ch.dim)
-            c += ch.dim
+    sp = getattr(t, "speed", None)
+    if sp is not None and sp.dim:
+        n_sp = int(getattr(sp, "n_speed", sp.dim // 2))
+        if getattr(sp, "step_duration", True) and n_sp < sp.dim:
+            out["speed"] = (c, c + n_sp)              # speed, then step duration
+            out["duration"] = (c + n_sp, c + sp.dim)
+        else:
+            out["speed"] = (c, c + sp.dim)
+        c += sp.dim
+    tm = getattr(t, "time", None)
+    if tm is not None and tm.dim:
+        out["time"] = (c, c + tm.dim)
+        c += tm.dim
     return out
 
 

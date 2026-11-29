@@ -438,6 +438,69 @@ def load_roma(path: str, max_traj: int | None = 20000, gap_min: float = 1.0,
     return out
 
 
+def load_sf(path: str, max_traj: int | None = 20000, gap_min: float = 10.0,
+            min_len: int = 20, max_len: int = 200, overlap: int = 100,
+            split_on_occupancy: bool = True, verbose: bool = True) -> list[Traj]:
+    """San Francisco taxis (Cabspotting, CRAWDAD epfl/mobility): a directory of
+    `new_<cab>.txt` files, one fix per line, newest first:
+
+        latitude longitude occupied unix_time
+
+    Times are converted to San Francisco wall-clock time (the convention of
+    every loader here). With `split_on_occupancy` a trajectory also ends when
+    a passenger gets in or out, so occupied stretches are passenger trips.
+    The cab id is the user id."""
+    import datetime as _dt
+    root = Path(path)
+    files = sorted(root.rglob("new_*.txt")) if root.is_dir() else [root]
+    if not files:
+        raise FileNotFoundError(f"Cabspotting: no new_*.txt files under {root}")
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo("America/Los_Angeles")
+    except Exception:                       # no tz database: fixed UTC-8
+        tz = _dt.timezone(_dt.timedelta(hours=-8))
+    out = []
+    for f in files:
+        cab = f.stem[4:] if f.stem.startswith("new_") else f.stem
+        rows = []
+        for line in open(f, errors="ignore"):
+            p = line.split()
+            if len(p) < 4:
+                continue
+            try:
+                lat, lon, occ, ts = float(p[0]), float(p[1]), int(p[2]), int(p[3])
+            except ValueError:
+                continue
+            local = _dt.datetime.fromtimestamp(ts, tz).replace(tzinfo=None)
+            rows.append((_naive_hours(local), lon, lat, occ))
+        rows.sort()
+        if split_on_occupancy:
+            seg, segs = [], []
+            for r in rows:
+                if seg and r[3] != seg[-1][3]:
+                    segs.append(seg)
+                    seg = []
+                seg.append(r)
+            if seg:
+                segs.append(seg)
+        else:
+            segs = [rows]
+        for seg in segs:
+            out += _split_on_gaps([r[:3] for r in seg], gap_min / 60.0, min_len,
+                                  max_len, uid=cab, overlap=overlap)
+        if max_traj and len(out) >= max_traj:
+            out = out[:max_traj]
+            break
+    if verbose and out:
+        ll = np.concatenate([t.lonlat for t in out])
+        print(f"San Francisco: {len(out)} trajectories, {len({t.uid for t in out})} "
+              f"cabs, bbox lon [{ll[:,0].min():.3f}, {ll[:,0].max():.3f}] "
+              f"lat [{ll[:,1].min():.3f}, {ll[:,1].max():.3f}]  "
+              f"(San Francisco is near lon -122.42, lat 37.77)")
+    return out
+
+
 def load_ais(path: str, max_traj: int | None = 20000, gap_h: float = 1.0,
              min_len: int = 20, max_len: int = 200) -> list[Traj]:
     """MarineCadastre AIS csv: MMSI, BaseDateTime, LAT, LON, ...
@@ -512,6 +575,7 @@ def _load_csv(path, **kw):
 
 LOADERS = {"porto": load_porto, "tdrive": load_tdrive,
            "geolife": load_geolife, "roma": load_roma, "ais": load_ais,
+           "sf": load_sf,
            "csv": _load_csv}
 DATASETS = ("synthetic", "synthetic_hard") + tuple(LOADERS)
 
@@ -623,12 +687,19 @@ def load_available(names, paths=None, kw_for=None, required=1,
 # --------------------------------------------------------------------------
 # augmentations (GPE's positive-pair recipe, kept identical for comparability)
 # --------------------------------------------------------------------------
+def _same_source(src: Traj, out: Traj) -> Traj:
+    """Copies of a trajectory keep its dataset tag (multi-source training)."""
+    if hasattr(src, "src"):
+        out.src = src.src
+    return out
+
+
 def augment(traj: Traj, rng, drop: float = 0.1, jitter_m: float = 20.0) -> Traj:
     keep = rng.random(len(traj)) > drop
     keep[0] = keep[-1] = True
     xy, ref = lonlat_to_enu(traj.lonlat)
     xy = xy[keep] + rng.normal(0, jitter_m / 2.0, size=(keep.sum(), 2))
-    return Traj(enu_to_lonlat(xy, ref), traj.t[keep], traj.uid)
+    return _same_source(traj, Traj(enu_to_lonlat(xy, ref), traj.t[keep], traj.uid))
 
 
 def augment_geo(traj: Traj, rng, drop: float = 0.1, jitter_m: float = 20.0,
@@ -655,8 +726,8 @@ def augment_geo(traj: Traj, rng, drop: float = 0.1, jitter_m: float = 20.0,
 
 def odd_even_split(traj: Traj) -> tuple[Traj, Traj]:
     """t2vec / GPE evaluation protocol: sub-sample to two half-rate copies."""
-    return (Traj(traj.lonlat[0::2], traj.t[0::2], traj.uid),
-            Traj(traj.lonlat[1::2], traj.t[1::2], traj.uid))
+    return (_same_source(traj, Traj(traj.lonlat[0::2], traj.t[0::2], traj.uid)),
+            _same_source(traj, Traj(traj.lonlat[1::2], traj.t[1::2], traj.uid)))
 
 
 def space_shift(trajs: list[Traj], src_box, dst_box) -> list[Traj]:

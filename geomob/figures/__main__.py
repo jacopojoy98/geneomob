@@ -19,6 +19,8 @@ from .style import save, use_paper_style
 
 # Detection rules: (predicate on the parsed JSON, builder, default figure name)
 RULES = [
+    (lambda d: d.get("frames") is True and "results" in d, "frames", None),
+    (lambda d: d.get("curves") is True and "datasets" in d, "curves", None),
     (lambda d: d.get("transfer") is True and "results" in d, "transfer_suite", None),
     (lambda d: d.get("relocate") is True and "datasets" in d, "relocate", None),
     (lambda d: d.get("robust") is True and "datasets" in d, "robust", None),
@@ -78,9 +80,11 @@ CAPTIONS = {
         "worse: red rows are channels the task relies on. Every variant "
         "computes the full token and drops the columns of the removed "
         "channels, so the remaining channels are exactly those of the full "
-        "model. Second line: one standard deviation over seeds of the paired "
-        "change. n/a: the task's GEO has no such channel (no speed for "
-        "travel-time estimation, no time or speed for similarity).",
+        "model. The speed channel is split into speed proper and the step "
+        "duration (the sampling interval of the device). Second line: one "
+        "standard deviation over seeds of the paired change. n/a: the task's "
+        "GEO has no such channel (no speed for travel-time estimation, no "
+        "time or speed for similarity).",
     "fig_ablation_robust":
         "Channel ablation under translations and rotations. Left: change "
         "on the untransformed test set; right: change of the worst score "
@@ -109,7 +113,11 @@ CAPTIONS = {
         "(re-fitted only when the city changes), with steps read in units of "
         "the corpus' median step. Every training keeps its best epoch on a "
         "validation part of its own budget. Bands and error bars: $\\pm$1 "
-        "standard deviation over seeds.",
+        "standard deviation over seeds. Panels titled \"all others\" train "
+        "one model on every other dataset at once (each read in its own "
+        "frame) and transfer it to the target. Grey dotted line (travel "
+        "time): a least-squares line on path length and departure time "
+        "fitted on the whole target.",
     "fig_transfer_suite_eta_rank":
         "Transfer across datasets, travel-time estimation in rank correlation "
         "(Spearman) between predicted and true travel times: whether a model "
@@ -127,14 +135,59 @@ CAPTIONS = {
         "Zero-shot transfer: the share of the in-domain score that each method "
         "keeps when trained on the source (row) and applied to the target "
         "(column) without target labels; 100 means nothing is lost. For "
-        "lower-is-better metrics the ratio is in-domain over zero-shot. Right: "
-        "GEO minus GPE in percentage points (blue: GEO keeps more).",
+        "lower-is-better metrics the ratio is in-domain over zero-shot; travel "
+        "time uses the calibrated zero-shot model. The row \"all others\" is "
+        "the model trained on every other dataset at once. Right: GEO minus "
+        "GPE in percentage points (blue: GEO keeps more).",
     "fig_transfer_suite_summary":
         "Transfer across datasets, summary. For every source-target pair "
         "(row) and task (column): each method's score when trained on the "
         "target itself (dot) and when trained on the source and applied "
         "zero-shot (ring), with the relative change; red marks a loss above "
         "5\\%.",
+    "fig_frames":
+        "Frame against encoding. Each encoding of position (colour: GPE, the "
+        "coordinates themselves (XY), GEO's lattice) is fed either raw "
+        "longitude and latitude (hollow, left) or coordinates in GEO's frame, "
+        "re-fitted on each city without labels (filled, right); spatial "
+        "channels only (travel time: plus the path length). Rows are test "
+        "datasets; columns are conditions: in domain; the whole test city "
+        "translated or rotated (worst over the sweep); every test trip moved "
+        "on its own (worst over the sweep), where no frame can follow; the "
+        "model trained on each other dataset and applied without labels (mean "
+        "over sources; travel time calibrated on a few labelled trips); and "
+        "trained from scratch on a few trajectories. The vertical gap between "
+        "the two markers of an encoding is the effect of the frame; the gaps "
+        "between filled markers are the effect of the encoding. Travel time: "
+        "the dotted grey line is a least-squares line on path length and "
+        "departure time. Bars: $\\pm$1 standard deviation over seeds.",
+    "fig_frames_summary":
+        "Where the gap between GEO and GPE comes from. Each cell is the "
+        "relative change of the task metric (signed so that positive is "
+        "better) for one contrast (row) under one condition (column), "
+        "averaged over test datasets; $k/n$: the number of datasets where it "
+        "is positive. Rows above the rule change only the coordinates (raw "
+        "longitude and latitude to GEO's frame) for a fixed encoding; rows "
+        "below it change only the encoding for fixed coordinates; the last "
+        "row is GEO against GPE as published. Colours saturate at "
+        "$\\pm$50\\%.",
+    "fig_curves":
+        "Learning curves in domain. Each encoder is trained from scratch on "
+        "the number of training trajectories on the horizontal axis (log "
+        "scale) and tested on the same test set throughout; every run keeps "
+        "its best epoch on a validation part of its own budget and takes at "
+        "least a fixed number of optimisation steps. Grey lines are the "
+        "task's baselines refitted on the same budgets (travel time: least "
+        "squares on path length and departure time; mode detection: "
+        "hand-crafted kinematic features with logistic regression; "
+        "trajectory-user linking: majority class and chance). Bands: "
+        "$\\pm$1 standard deviation over seeds.",
+    "fig_curves_summary":
+        "Sample efficiency, summary: the relative change of GEO against GPE "
+        "(positive = GEO better) for every task and dataset (row) at every "
+        "training budget (column). An asterisk and bold type mark gaps larger "
+        "than one standard deviation over seeds. Colours saturate at "
+        "$\\pm$30\\%.",
     "fig_robust":
         "Robustness to rigid motions. Each model is trained once; the test set "
         "is then translated, rotated, or both, which changes no distance, "
@@ -160,8 +213,9 @@ CAPTIONS = {
         "correction across all settings.",
     "fig_by_dataset":
         "The same task on every dataset, one panel per dataset. Bars are the "
-        "encoders, hatching the sequence model. Each panel has its own scale: "
-        "compare encoders within a panel, not heights across panels.",
+        "encoders, hatching the sequence model; grey lines are the task's "
+        "baselines fitted on the same training split. Each panel has its own "
+        "scale: compare encoders within a panel, not heights across panels.",
     "fig_similarity_by_dataset":
         "Local trajectory-similarity metrics for each dataset separately "
         "(the averages over datasets are in the GPE-layout table).",
@@ -260,9 +314,14 @@ CAPTIONS = {
         "Trajectory-user linking with each encoding fed to an LSTM or a "
         "Transformer. Dashed lines are the majority-class and random baselines.",
     "fig_downstream_eta":
-        "Travel-time estimation. Paths are resampled at a fixed arc-length "
-        "step and the time channel carries only the departure time, so neither "
-        "the number of points nor the timestamps reveal the duration.",
+        "Travel-time estimation. Recordings are cut into trips at stays (at "
+        "least five minutes within 100 m), so that waiting time is not part of "
+        "a trip; paths are resampled at a fixed arc-length step and the time "
+        "channel carries only the departure time, so neither the number of "
+        "points nor the timestamps reveal the duration. Every encoder also "
+        "receives the path length, which mean pooling would otherwise hide. "
+        "Dashed lines: a constant and a least-squares line on path length "
+        "and departure time, fitted on the same training trips.",
     "fig_downstream_mode":
         "Transportation-mode detection on the labelled GeoLife users, "
         "user-disjoint split, with a hand-crafted kinematic baseline.",
@@ -305,6 +364,14 @@ def build_from(path: Path):
                 continue
         except Exception:
             continue
+        if kind == "frames":
+            from . import builders_frames as F
+            TABLES.append(F.tex_frames(data))
+            return F.fig_frames(data)
+        if kind == "curves":
+            from . import builders_curves as K
+            TABLES.append(K.tex_curves(data))
+            return K.fig_curves(data)
         if kind == "transfer_suite":
             from . import builders_ablation as A
             from . import builders_transfer as T

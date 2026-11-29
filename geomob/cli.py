@@ -132,6 +132,20 @@ def main(argv=None):
     road.add_argument("--seed", type=int, default=0)
     road.add_argument("--out", default=None)
 
+    def eta_opts(sp):
+        """Travel-time protocol options, the same on every command with ETA."""
+        sp.add_argument("--eta-length-feature", action=argparse.BooleanOptionalAction,
+                        default=True,
+                        help="travel time: give every encoder the path length (one "
+                             "extra column, log(1 + km)); the sequence models average "
+                             "over tokens and would otherwise not see it")
+        sp.add_argument("--eta-split-stops-min", type=float, default=5.0,
+                        help="travel time: cut trajectories where the object stays "
+                             "within --eta-stop-radius-m for at least this many "
+                             "minutes, so a trip is a trip (0 = off)")
+        sp.add_argument("--eta-stop-radius-m", type=float, default=100.0,
+                        help="travel time: radius of a stop (metres)")
+
     ds = sub.add_parser(
         "downstream",
         help="encoders x backbones on TUL / ETA / mode / anomaly (GeoLife)")
@@ -168,6 +182,7 @@ def main(argv=None):
                     help="channel ablation of GEO with every channel (geo_ts): drop = "
                          "leave one channel out, only = one channel alone; results "
                          "go under 'ablation' in the results file")
+    eta_opts(ds)
     ds.add_argument("--device", default="cpu")
     ds.add_argument("--out", default=None)
 
@@ -410,6 +425,7 @@ def main(argv=None):
     rl.add_argument("--bs", type=int, default=128)
     rl.add_argument("--lr", type=float, default=1e-3)
     rl.add_argument("--seeds", type=int, nargs="+", default=[0])
+    eta_opts(rl)
     rl.add_argument("--device", default="cpu")
     rl.add_argument("--out", default=None)
 
@@ -461,6 +477,7 @@ def main(argv=None):
     rb.add_argument("--bs", type=int, default=128)
     rb.add_argument("--lr", type=float, default=1e-3)
     rb.add_argument("--seeds", type=int, nargs="+", default=[0])
+    eta_opts(rb)
     rb.add_argument("--device", default="cpu")
     rb.add_argument("--out", default=None)
     rb.add_argument("--search", action="store_true",
@@ -558,6 +575,11 @@ def main(argv=None):
     ts.add_argument("--ft-lr", type=float, default=None,
                     help="fine-tuning learning rate (default: --lr)")
     ts.add_argument("--seeds", type=int, nargs="+", default=[0])
+    eta_opts(ts)
+    ts.add_argument("--multi-source", action="store_true",
+                    help="also train one model on all datasets but one (each in "
+                         "its own frame) and transfer it to the one left out; "
+                         "needs three or more datasets")
     ts.add_argument("--device", default="cpu")
     ts.add_argument("--out", default=None)
     ts.add_argument("--ablations", default="none", choices=["none", "drop", "only", "both"],
@@ -593,6 +615,92 @@ def main(argv=None):
                          "go (default: <out>_search)")
     ts.add_argument("--no-resume", action="store_true",
                     help="ignore search trials already in trials.jsonl")
+
+    fr = sub.add_parser(
+        "frames", help="frame against encoding: {GPE, XY, GEO} x {raw lon/lat, "
+                       "GEO's frame}, in domain, city moved, trips moved, "
+                       "zero-shot and few-shot")
+    fr.add_argument("--datasets", nargs="+", default=["tdrive", "porto", "geolife"])
+    fr.add_argument("--paths", nargs="*", default=[],
+                    help="name=path pairs; otherwise [paths] / DATA_<NAME>")
+    fr.add_argument("--tasks", nargs="+", default=["similarity", "eta", "mode"],
+                    choices=["similarity", "eta", "mode"])
+    fr.add_argument("--encodings", nargs="+", default=["gpe", "xy", "geo"],
+                    choices=["gpe", "xy", "geo", "geo_loc"],
+                    help="geo = location + movement; geo_loc = GEO's location "
+                         "lattice alone")
+    fr.add_argument("--kinds", nargs="+", default=["lstm"],
+                    choices=["lstm", "transformer", "gnn"])
+    fr.add_argument("--budgets", type=float, nargs="*", default=[50, 200],
+                    help="few-shot: numbers of training trajectories (from scratch)")
+    fr.add_argument("--shifts-km", type=float, nargs="*",
+                    default=[1.0, 10.0, 100.0, 1000.0],
+                    help="translations (km) for the moved conditions")
+    fr.add_argument("--angles", type=float, nargs="*", default=[15.0, 45.0, 90.0],
+                    help="rotations (degrees) for the moved conditions")
+    fr.add_argument("--combined", nargs="*", default=["10:30", "100:45"],
+                    help="rotation AND translation, as km:degrees")
+    fr.add_argument("--frame-origin", default="median",
+                    choices=["median", "mean", "anchor"],
+                    help="origin of GEO's frame (median: it moves with a moved city)")
+    fr.add_argument("--min-steps", type=int, default=200,
+                    help="minimum optimisation steps per training (small budgets)")
+    fr.add_argument("--no-early-stopping", action="store_true",
+                    help="train for exactly --epochs instead of keeping the best "
+                         "epoch on a validation part of each training set")
+    fr.add_argument("--calib-n", type=int, default=50,
+                    help="travel time zero-shot: labelled target trips for the "
+                         "calibration line (0 = raw zero-shot)")
+    fr.add_argument("--eta-max-min", type=float, default=180.0,
+                    help="travel time: drop trips longer than this (minutes)")
+    fr.add_argument("--n-train", type=int, default=None)
+    fr.add_argument("--n-test", type=int, default=2000)
+    fr.add_argument("--max-traj", type=int, default=20000)
+    fr.add_argument("--epochs", type=int, default=5)
+    fr.add_argument("--bs", type=int, default=128)
+    fr.add_argument("--lr", type=float, default=1e-3)
+    fr.add_argument("--seeds", type=int, nargs="+", default=[0])
+    eta_opts(fr)
+    fr.add_argument("--device", default="cpu")
+    fr.add_argument("--out", default=None)
+
+    cu = sub.add_parser(
+        "curves", help="learning curves: every downstream task trained from "
+                       "scratch on growing numbers of trajectories")
+    cu.add_argument("--datasets", nargs="+", default=["tdrive", "porto", "geolife"])
+    cu.add_argument("--paths", nargs="*", default=[],
+                    help="name=path pairs; otherwise [paths] / DATA_<NAME>")
+    cu.add_argument("--tasks", nargs="+",
+                    default=["similarity", "tul", "eta", "mode", "anomaly"],
+                    choices=["similarity", "tul", "eta", "mode", "anomaly"])
+    cu.add_argument("--encoders", nargs="+", default=["gpe", "geo"],
+                    choices=["gpe", "gpe_ts", "geo", "geo_ts"])
+    cu.add_argument("--budgets", type=int, nargs="+",
+                    default=[50, 100, 200, 500, 1000, 5000],
+                    help="numbers of training trajectories")
+    cu.add_argument("--all", dest="include_all", default=False,
+                    action=argparse.BooleanOptionalAction,
+                    help="also train on the whole training split (--no-all: not)")
+    cu.add_argument("--kind", default="lstm", choices=["lstm", "transformer", "gnn"])
+    cu.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2, 3, 4])
+    cu.add_argument("--epochs", type=int, default=10)
+    cu.add_argument("--bs", type=int, default=64)
+    cu.add_argument("--lr", type=float, default=1e-3)
+    cu.add_argument("--max-traj", type=int, default=20000)
+    cu.add_argument("--min-steps", type=int, default=200,
+                    help="minimum optimisation steps per training (small budgets)")
+    cu.add_argument("--no-early-stopping", action="store_true",
+                    help="train for exactly --epochs (and --min-steps) instead of "
+                         "keeping the best epoch on a validation part of the budget")
+    cu.add_argument("--min-trips", type=int, default=10,
+                    help="TUL: users with fewer trajectories are dropped")
+    cu.add_argument("--sim-n-test", type=int, default=2000,
+                    help="similarity: number of test trajectories")
+    cu.add_argument("--eta-max-min", type=float, default=180.0,
+                    help="travel time: drop trips longer than this (minutes)")
+    eta_opts(cu)
+    cu.add_argument("--device", default="cpu")
+    cu.add_argument("--out", default=None)
 
     cfgp = sub.add_parser("config", help="write a commented config template "
                                          "listing every hyperparameter")
@@ -638,7 +746,7 @@ def main(argv=None):
     args._cfg_overrides = {
         sec: _cfg.section_overrides(cfg, sub.choices, sec)
         for sec in ("gpe_suite", "downstream", "anomaly", "relocate", "robust",
-                    "transfer_suite")} if cfg else {}
+                    "transfer_suite", "frames", "curves")} if cfg else {}
     args._subparsers = sub.choices
     args._cfg = cfg
     _cfg.start_run(args.cmd, argparse.Namespace(**{
@@ -712,7 +820,42 @@ def _dispatch(args):
                    n_train=args.n_train, n_test=args.n_test,
                    max_traj=args.max_traj, epochs=args.epochs, bs=args.bs,
                    lr=args.lr, seeds=tuple(args.seeds), device=args.device,
+                   eta_length_feature=args.eta_length_feature,
+                   eta_split_stops_min=args.eta_split_stops_min,
+                   eta_stop_radius_m=args.eta_stop_radius_m,
                    out=args.out)
+
+    if args.cmd == "frames":
+        from .experiments.exp_frames import run as _fr
+        return _fr(datasets=tuple(args.datasets), paths=_paths(args.paths),
+                   tasks=tuple(args.tasks), kinds=tuple(args.kinds),
+                   encodings=tuple(args.encodings), budgets=tuple(args.budgets),
+                   shifts_km=tuple(args.shifts_km), angles=tuple(args.angles),
+                   combined=tuple(args.combined), n_train=args.n_train,
+                   n_test=args.n_test, max_traj=args.max_traj, epochs=args.epochs,
+                   bs=args.bs, lr=args.lr, seeds=tuple(args.seeds),
+                   device=args.device, frame_origin=args.frame_origin,
+                   early_stopping=not args.no_early_stopping,
+                   min_steps=args.min_steps, calib_n=args.calib_n,
+                   eta_length_feature=args.eta_length_feature,
+                   eta_split_stops_min=args.eta_split_stops_min,
+                   eta_stop_radius_m=args.eta_stop_radius_m,
+                   eta_max_min=args.eta_max_min, out=args.out)
+
+    if args.cmd == "curves":
+        from .experiments.exp_curves import run as _cu
+        return _cu(datasets=tuple(args.datasets), paths=_paths(args.paths),
+                   tasks=tuple(args.tasks), encoders=tuple(args.encoders),
+                   budgets=tuple(args.budgets), include_all=args.include_all,
+                   kind=args.kind, seeds=tuple(args.seeds), epochs=args.epochs,
+                   bs=args.bs, lr=args.lr, max_traj=args.max_traj,
+                   min_steps=args.min_steps,
+                   early_stopping=not args.no_early_stopping,
+                   min_trips=args.min_trips, sim_n_test=args.sim_n_test,
+                   eta_length_feature=args.eta_length_feature,
+                   eta_split_stops_min=args.eta_split_stops_min,
+                   eta_stop_radius_m=args.eta_stop_radius_m,
+                   eta_max_min=args.eta_max_min, device=args.device, out=args.out)
 
     if args.cmd == "robust":
         from .experiments.exp_robust import run as _rb
@@ -722,6 +865,9 @@ def _dispatch(args):
                    angles=tuple(args.angles), combined=tuple(args.combined),
                    direction_deg=args.direction_deg, diagnostics=args.diagnostics,
                    ablations=args.ablations,
+                   eta_length_feature=args.eta_length_feature,
+                   eta_split_stops_min=args.eta_split_stops_min,
+                   eta_stop_radius_m=args.eta_stop_radius_m,
                    similarity_extras=args.similarity_extras, n_train=args.n_train,
                    n_test=args.n_test, max_traj=args.max_traj, epochs=args.epochs,
                    bs=args.bs, lr=args.lr, seeds=tuple(args.seeds),
@@ -750,6 +896,10 @@ def _dispatch(args):
                    stop_val_frac=args.stop_val_frac, min_steps=args.min_steps,
                    ft_shrink=args.ft_shrink, ft_noise=args.ft_noise,
                    calib_n=args.calib_n, eta_max_min=args.eta_max_min,
+                   multi_source=args.multi_source,
+                   eta_length_feature=args.eta_length_feature,
+                   eta_split_stops_min=args.eta_split_stops_min,
+                   eta_stop_radius_m=args.eta_stop_radius_m,
                    search=args.search,
                    space=args._cfg.get("search_space"), base_config=args._cfg,
                    search_method=args.search_method, n_trials=args.n_trials,
@@ -803,6 +953,9 @@ def _dispatch(args):
                    anomaly_rate=args.anomaly_rate, severity=args.severity,
                    eta_max_min=args.eta_max_min, z_dim=args.z_dim, k=args.k,
                    sim_n_test=args.sim_n_test, ablations=args.ablations,
+                   eta_length_feature=args.eta_length_feature,
+                   eta_split_stops_min=args.eta_split_stops_min,
+                   eta_stop_radius_m=args.eta_stop_radius_m,
                    device=args.device, out=args.out)
 
     if args.cmd == "gpe_suite":

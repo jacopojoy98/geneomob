@@ -196,6 +196,201 @@ def resample_by_distance(traj: Traj, step_m: float = 30.0, min_points: int = 6,
                 traj.label), length
 
 
+def split_at_stops(traj: Traj, radius_m: float = 100.0, min_stay_min: float = 5.0,
+                   min_points: int = 2) -> list[Traj]:
+    """Cut a trajectory where the object stays put: at least `min_stay_min`
+    minutes within `radius_m` of one point (stay-point rule of Li et al.,
+    2008). Returns the moving pieces between stays.
+
+    Travel time needs this: a T-Drive 'trajectory' is a window of a taxi's
+    day, waiting at ranks included, and its duration is not the duration of
+    a trip. Short halts (traffic lights, a few minutes in a jam) stay inside
+    a trip."""
+    if min_stay_min <= 0 or len(traj) < 3:
+        return [traj]
+    xy = lonlat_to_enu(traj.lonlat)[0]
+    t = np.asarray(traj.t, dtype=np.float64) * 60.0          # minutes
+    n, pieces, start, i = len(xy), [], 0, 0
+    while i < n - 1:
+        j = i + 1
+        while j < n and np.hypot(*(xy[j] - xy[i])) <= radius_m:
+            j += 1
+        if t[j - 1] - t[i] >= min_stay_min:      # points i .. j-1 are a stay
+            if i + 1 - start >= min_points:
+                pieces.append((start, i + 1))     # the trip ends where it stops
+            start = j - 1                         # the next one leaves from there
+            i = j - 1
+        else:
+            i += 1
+    if n - start >= min_points:
+        pieces.append((start, n))
+    return [Traj(traj.lonlat[a:b], traj.t[a:b], traj.uid, traj.label)
+            for a, b in pieces]
+
+
+def eta_items(trajs, step_m=30.0, max_min=180.0, stop_min=5.0, stop_radius_m=100.0):
+    """Travel-time examples: [(path resampled every step_m, length_m,
+    duration_min, departure_h)]. Trips are cut at stops first (stop_min > 0),
+    then kept if they last 0.5 .. max_min minutes."""
+    out = []
+    for t0 in trajs:
+        for t in split_at_stops(t0, stop_radius_m, stop_min):
+            dur = (t.t[-1] - t.t[0]) * 60.0
+            if not (0.5 <= dur <= max_min):
+                continue
+            r = resample_by_distance(t, step_m)
+            if r is not None:
+                out.append((r[0], r[1], dur, float(t.t[0])))
+    return out
+
+
+def eta_baselines(train_items, test_items):
+    """Two references every travel-time model must beat: the training mean,
+    and least squares on path length and departure time."""
+    ytr = np.array([it[2] for it in train_items])
+    yte = np.array([it[2] for it in test_items])
+
+    def feats(its):
+        h = np.array([it[3] for it in its])
+        L = np.array([it[1] for it in its])
+        return np.c_[np.log1p(L), L / 1000.0,
+                     np.sin(2 * np.pi * (h % 24) / 24), np.cos(2 * np.pi * (h % 24) / 24),
+                     np.sin(2 * np.pi * ((h // 24) % 7) / 7),
+                     np.cos(2 * np.pi * ((h // 24) % 7) / 7)]
+    return {"constant": regression_metrics(np.full(len(yte), ytr.mean()), yte),
+            "length+departure linear": regression_metrics(
+                _fit_linear(feats(train_items), ytr, feats(test_items)), yte)}
+
+
+class WithLength:
+    """A tokenizer plus one column, log(1 + path length in km), constant along
+    the path. Travel time is mostly path length, and every sequence model
+    here averages over tokens, which hides how many tokens there were; this
+    gives the length to every encoder alike (the route is known before the
+    trip in path-based travel-time estimation). Everything else is
+    delegated to the wrapped tokenizer, attribute writes included."""
+
+    is_wrapper = True
+
+    def __init__(self, tok):
+        object.__setattr__(self, "tok", tok)
+
+    @property
+    def dim(self):
+        return self.tok.dim + 1
+
+    @staticmethod
+    def length_km(traj):
+        xy = lonlat_to_enu(traj.lonlat)[0]
+        return float(np.linalg.norm(np.diff(xy, axis=0), axis=1).sum()) / 1000.0
+
+    def __call__(self, traj):
+        x = self.tok(traj)
+        col = np.full((len(x), 1), np.log1p(self.length_km(traj)), dtype=x.dtype)
+        return np.concatenate([x, col], axis=1)
+
+    def __getattr__(self, name):
+        if name.startswith("__") or name == "tok":
+            raise AttributeError(name)
+        if name == "frontend":
+            make = getattr(object.__getattribute__(self, "tok"), "frontend")
+            return lambda: _frontend_plus_one(make())
+        return getattr(object.__getattribute__(self, "tok"), name)
+
+    def __setattr__(self, name, value):
+        setattr(object.__getattribute__(self, "tok"), name, value)
+
+
+def _frontend_plus_one(fe):
+    """A learnable front end that also passes the last raw column through."""
+    keep = getattr(fe, "keep_idx", None)
+    if keep is not None:
+        del fe._buffers["keep_idx"]
+    n_raw = max(max(a, (b if k == "pass" else a + (2 if k == "xy" else 1)))
+                for k, a, b in fe.plan)
+    with torch.no_grad():
+        n_out = fe(torch.zeros(1, 1, n_raw)).shape[-1]
+    fe.plan.append(("pass", n_raw, n_raw + 1))
+    if keep is not None:
+        fe.set_keep(torch.cat([keep, torch.tensor([n_out], dtype=torch.long)]))
+    return fe
+
+
+def with_length(tok, cfg):
+    """WithLength(tok) when [eta_length_feature] is on (the default)."""
+    if not cfg.get("eta_length_feature", True) or isinstance(tok, WithLength):
+        return tok
+    return WithLength(tok)
+
+
+# --------------------------------------------------------------------------
+# training budgets (learning curves) and early stopping
+# --------------------------------------------------------------------------
+def budget_indices(n, cfg, seed):
+    """All n training examples, or `train_budget` of them drawn by seed."""
+    b = cfg.get("train_budget")
+    if not b or b >= n:
+        return np.arange(n)
+    return np.sort(np.random.default_rng(1000 + seed).permutation(n)[:int(b)])
+
+
+def val_split(idx, cfg, seed):
+    """(training part, validation part) of a budget for early stopping; the
+    validation part comes out of the budget itself (10 %, 8 .. 1000)."""
+    idx = np.asarray(idx)
+    if not cfg.get("early_stopping") or len(idx) < 24:
+        return idx, idx[:0]
+    n_val = int(np.clip(round(0.1 * len(idx)), 8, 1000))
+    perm = np.random.default_rng(2000 + seed).permutation(len(idx))
+    return np.sort(idx[perm[n_val:]]), np.sort(idx[perm[:n_val]])
+
+
+def n_epochs(n, cfg, bs, contrastive=False):
+    """cfg['epochs'], or more when `min_steps` asks for it (small budgets)."""
+    if contrastive:
+        steps = max(1, n // max(min(bs, max(n // 2, 2)), 1))
+    else:
+        steps = max(1, int(np.ceil(n / bs)))
+    need = int(np.ceil(cfg.get("min_steps", 0) / steps))
+    return int(min(max(cfg["epochs"], need), cfg.get("max_epochs", 1000)))
+
+
+class BestEpoch:
+    """on_epoch callback: keeps the weights of the best validation epoch."""
+
+    def __init__(self, score_fn, higher, epochs, max_evals=50):
+        import copy as _copy
+        self._copy = _copy
+        self.score_fn, self.higher, self.epochs = score_fn, higher, epochs
+        self.every = max(1, epochs // max_evals)
+        self.v = self.state = None
+        self.ep = epochs
+
+    def __call__(self, model, ep):
+        if (ep + 1) % self.every and ep + 1 != self.epochs:
+            return
+        v = self.score_fn(model)
+        if np.isfinite(v) and (self.v is None or (v > self.v if self.higher else v < self.v)):
+            self.v, self.ep = v, ep + 1
+            self.state = self._copy.deepcopy(model.state_dict())
+
+    def restore(self, model):
+        if self.state is not None:
+            model.load_state_dict(self.state)
+        return model
+
+
+def fit_supervised(model, X, loss, cfg, seed, bs, val=None):
+    """_fit with the budget protocol: enough epochs for `min_steps`, and the
+    best epoch on `val = (score_fn, higher)` when given."""
+    epochs = n_epochs(len(X), cfg, bs)
+    best = BestEpoch(val[0], val[1], epochs) if val else None
+    _fit(model, X, loss, epochs, bs, cfg["lr"], cfg["device"], seed, on_epoch=best)
+    if best is not None:
+        best.restore(model)
+    return model
+
+
 def split_user_disjoint(trajs, frac_train=0.8, seed=0):
     from ..csvdata import user_disjoint_split
     if any(t.uid is None for t in trajs):
@@ -480,7 +675,24 @@ def task_similarity(trajs, encoders, backbones, seeds, cfg):
     def run(key, kind, seed):
         tok = make_tokenizer(key, "similarity")
         tok.fit(task.train)
-        model = task.fit(tok, kind, seed)
+        if not (cfg.get("train_budget") or cfg.get("early_stopping")
+                or cfg.get("min_steps")):
+            model = task.fit(tok, kind, seed)
+            return task.score(model, tok, task.test)
+        # learning-curve protocol: a budget, enough steps, best epoch
+        from .exp_similarity import evaluate, train_contrastive
+        tr, va = val_split(budget_indices(len(task.train), cfg, seed), cfg, seed)
+        trs = [task.train[i] for i in tr]
+        vt = [task.train[i] for i in va]
+        bs = min(cfg["bs"], max(len(trs) // 2, 2))
+        epochs = n_epochs(len(trs), cfg, cfg["bs"], contrastive=True)
+        best = (BestEpoch(lambda M: evaluate(M, tok, vt, cfg["device"])["MRR"],
+                          True, epochs) if len(vt) else None)
+        model = train_contrastive(tok, trs, kind=kind, epochs=epochs, bs=bs,
+                                  lr=cfg["lr"], device=cfg["device"], seed=seed,
+                                  on_epoch=best)
+        if best is not None:
+            best.restore(model)
         return task.score(model, tok, task.test)
 
     return _grid(run, encoders, backbones, seeds, "similarity"), {}, \
@@ -500,8 +712,13 @@ def task_tul(trajs, encoders, backbones, seeds, cfg):
     users = sorted({t.uid for t in train})
     ix = {u: i for i, u in enumerate(users)}
     test = [t for t in test if t.uid in ix]
-    ytr = np.array([ix[t.uid] for t in train])
-    yte = np.array([ix[t.uid] for t in test])
+    if len(users) < 2 or not test:
+        raise ValueError(f"trajectory-user linking needs at least 2 users with "
+                         f"{cfg['min_trips']}+ trips and a non-empty test split "
+                         f"(got {len(users)} users, {len(test)} test trips); "
+                         f"lower --min-trips or load more trajectories")
+    ytr = np.array([ix[t.uid] for t in train], dtype=int)
+    yte = np.array([ix[t.uid] for t in test], dtype=int)
     C = len(users)
     base = {"majority": float(np.bincount(yte, minlength=C).max() / len(yte)),
             "random": 1.0 / C}
@@ -511,13 +728,19 @@ def task_tul(trajs, encoders, backbones, seeds, cfg):
     def run(key, kind, seed):
         tok = make_tokenizer(key, "tul")
         tok.fit(train)
-        S = Standardiser().fit([tok(t) for t in train], getattr(tok, "raw_cols", None))
-        Xtr, Xte = S([tok(t) for t in train]), S([tok(t) for t in test])
-        yt = torch.from_numpy(ytr).long()
+        tr, va = val_split(budget_indices(len(train), cfg, seed), cfg, seed)
+        trs = [train[i] for i in tr]
+        S = Standardiser().fit([tok(t) for t in trs], getattr(tok, "raw_cols", None))
+        Xtr, Xte = S([tok(t) for t in trs]), S([tok(t) for t in test])
+        yt = torch.from_numpy(ytr[tr]).long()
         model = _head(tok, C, kind, seed)
-        _fit(model, Xtr, lambda M, x, m, b: nn.functional.cross_entropy(
-            M(x, m), yt[b].to(x.device)), cfg["epochs"], cfg["bs"], cfg["lr"],
-            cfg["device"], seed)
+        val = None
+        if len(va):
+            Xv, yv = S([tok(train[i]) for i in va]), ytr[va]
+            val = (lambda M: classification_metrics(
+                _apply(M, Xv, cfg["device"]), yv, C)[0]["acc@1"], True)
+        fit_supervised(model, Xtr, lambda M, x, m, b: nn.functional.cross_entropy(
+            M(x, m), yt[b].to(x.device)), cfg, seed, cfg["bs"], val)
         met = classification_metrics(_apply(model, Xte, cfg["device"]), yte, C)[0]
         lw = _wavelengths(model)
         return {**met, **({"_wavelengths_m": lw} if lw else {})}
@@ -527,15 +750,9 @@ def task_tul(trajs, encoders, backbones, seeds, cfg):
 
 
 def task_eta(trajs, encoders, backbones, seeds, cfg):
-    items = []
-    for t in trajs:
-        dur_min = (t.t[-1] - t.t[0]) * 60.0
-        if not (0.5 <= dur_min <= cfg["eta_max_min"]):
-            continue
-        r = resample_by_distance(t, cfg["eta_step_m"])
-        if r is None:
-            continue
-        items.append((r[0], r[1], dur_min, t.t[0]))
+    items = eta_items(trajs, cfg["eta_step_m"], cfg["eta_max_min"],
+                      cfg.get("eta_split_stops_min", 5.0),
+                      cfg.get("eta_stop_radius_m", 100.0))
     # split the (path, length, duration, departure) items by user
     tr_i, te_i = _split_indices(items, seed=0)
     train, test = [items[i] for i in tr_i], [items[i] for i in te_i]
@@ -545,39 +762,49 @@ def task_eta(trajs, encoders, backbones, seeds, cfg):
     ytr = np.array([it[2] for it in train])
     yte = np.array([it[2] for it in test])
     print(f"[eta] {len(train)} train / {len(test)} test paths "
-          f"(resampled every {cfg['eta_step_m']:.0f} m), "
-          f"median duration {np.median(yte):.1f} min")
+          f"(cut at stops of {cfg.get('eta_split_stops_min', 5.0):g} min, resampled "
+          f"every {cfg['eta_step_m']:.0f} m), median duration {np.median(yte):.1f} min"
+          + ("; path length is an input" if cfg.get("eta_length_feature", True) else ""))
 
-    # baselines: constant, and least squares on length + departure time
-    def lin_feats(its):
-        return np.array([[np.log1p(it[1]), it[1] / 1000.0,
-                          np.sin(2 * np.pi * (it[3] % 24) / 24), np.cos(2 * np.pi * (it[3] % 24) / 24),
-                          np.sin(2 * np.pi * ((it[3] // 24) % 7) / 7), np.cos(2 * np.pi * ((it[3] // 24) % 7) / 7)]
-                         for it in its])
-    base = {"constant": regression_metrics(np.full(len(yte), ytr.mean()), yte),
-            "length+departure linear": regression_metrics(
-                _fit_linear(lin_feats(train), ytr, lin_feats(test)), yte)}
-    scale = float(ytr.std() + 1e-6)
-    mu = float(ytr.mean())
+    # baselines: constant, and least squares on length + departure time,
+    # fitted on the same training examples as the models
+    if cfg.get("train_budget"):
+        per = [eta_baselines([train[i] for i in budget_indices(len(train), cfg, sd)],
+                             test) for sd in seeds]
+        base = {k: _mean_dict([p[k] for p in per]) for k in per[0]}
+    else:
+        base = eta_baselines(train, test)
 
     def run(key, kind, seed):
         tok = make_tokenizer(key, "eta")
         tok.fit([it[0] for it in train])
-        S = Standardiser().fit([tok(it[0]) for it in train], getattr(tok, "raw_cols", None))
-        Xtr = S([tok(it[0]) for it in train])
+        tok = with_length(tok, cfg)
+        tr, va = val_split(budget_indices(len(train), cfg, seed), cfg, seed)
+        y = ytr[tr]
+        mu, scale = float(y.mean()), float(y.std() + 1e-6)
+        S = Standardiser().fit([tok(train[i][0]) for i in tr],
+                               getattr(tok, "raw_cols", None))
+        Xtr = S([tok(train[i][0]) for i in tr])
         Xte = S([tok(it[0]) for it in test])
-        yt = torch.from_numpy(((ytr - mu) / scale).astype(np.float32))
+        yt = torch.from_numpy(((y - mu) / scale).astype(np.float32))
         model = _head(tok, 1, kind, seed)
-        _fit(model, Xtr, lambda M, x, m, b: nn.functional.mse_loss(
-            M(x, m).squeeze(-1), yt[b].to(x.device)), cfg["epochs"], cfg["bs"],
-            cfg["lr"], cfg["device"], seed)
+        val = None
+        if len(va):
+            Xv, yv = S([tok(train[i][0]) for i in va]), (ytr[va] - mu) / scale
+            val = (lambda M: float(np.mean(np.abs(
+                _apply(M, Xv, cfg["device"]).squeeze(-1) - yv))), False)
+        fit_supervised(model, Xtr, lambda M, x, m, b: nn.functional.mse_loss(
+            M(x, m).squeeze(-1), yt[b].to(x.device)), cfg, seed, cfg["bs"], val)
         pred = _apply(model, Xte, cfg["device"]).squeeze(-1) * scale + mu
         met = regression_metrics(pred, yte)
         lw = _wavelengths(model)
         return {**met, **({"_wavelengths_m": lw} if lw else {})}
 
     return _grid(run, encoders, backbones, seeds, "eta"), base, \
-        {"n_train": len(train), "n_test": len(test), "step_m": cfg["eta_step_m"]}
+        {"n_train": len(train), "n_test": len(test), "step_m": cfg["eta_step_m"],
+         "split_stops_min": cfg.get("eta_split_stops_min", 5.0),
+         "length_feature": bool(cfg.get("eta_length_feature", True)),
+         "median_duration_min": float(np.median(yte))}
 
 
 def _split_indices(items, frac_train=0.8, seed=0):
@@ -616,10 +843,20 @@ def task_mode(trajs, encoders, backbones, seeds, cfg):
     Ftr = np.stack([kinematic_features(t) for t in train])
     Fte = np.stack([kinematic_features(t) for t in test])
     hand, hand_pc = classification_metrics(_fit_linear(Ftr, ytr, Fte, C), yte, C)
-    base = {"majority": classification_metrics(
-                np.eye(C)[np.full(len(yte), np.bincount(ytr, minlength=C).argmax())],
-                yte, C)[0],
-            "hand-crafted kinematics + logistic": hand}
+    if cfg.get("train_budget"):        # the baselines see the same budget
+        per = []
+        for sd in seeds:
+            b = budget_indices(len(train), cfg, sd)
+            per.append({"majority": classification_metrics(
+                np.eye(C)[np.full(len(yte), np.bincount(ytr[b], minlength=C).argmax())],
+                yte, C)[0], "hand-crafted kinematics + logistic": classification_metrics(
+                _fit_linear(Ftr[b], ytr[b], Fte, C), yte, C)[0]})
+        base = {k: _mean_dict([p[k] for p in per]) for k in per[0]}
+    else:
+        base = {"majority": classification_metrics(
+                    np.eye(C)[np.full(len(yte), np.bincount(ytr, minlength=C).argmax())],
+                    yte, C)[0],
+                "hand-crafted kinematics + logistic": hand}
     counts = {c: int((ytr == ix[c]).sum()) for c in classes}
     print(f"[mode] classes {counts} (train), {len(train)} train / {len(test)} test, "
           f"hand-crafted macro-F1 {hand['macro_F1']:.3f}")
@@ -629,13 +866,19 @@ def task_mode(trajs, encoders, backbones, seeds, cfg):
     def run(key, kind, seed):
         tok = make_tokenizer(key, "mode")
         tok.fit(train)
-        S = Standardiser().fit([tok(t) for t in train], getattr(tok, "raw_cols", None))
-        Xtr, Xte = S([tok(t) for t in train]), S([tok(t) for t in test])
-        yt = torch.from_numpy(ytr).long()
+        tr, va = val_split(budget_indices(len(train), cfg, seed), cfg, seed)
+        trs = [train[i] for i in tr]
+        S = Standardiser().fit([tok(t) for t in trs], getattr(tok, "raw_cols", None))
+        Xtr, Xte = S([tok(t) for t in trs]), S([tok(t) for t in test])
+        yt = torch.from_numpy(ytr[tr]).long()
         model = _head(tok, C, kind, seed)
-        _fit(model, Xtr, lambda M, x, m, b: nn.functional.cross_entropy(
-            M(x, m), yt[b].to(x.device)), cfg["epochs"], cfg["bs"], cfg["lr"],
-            cfg["device"], seed)
+        val = None
+        if len(va):
+            Xv, yv = S([tok(train[i]) for i in va]), ytr[va]
+            val = (lambda M: classification_metrics(
+                _apply(M, Xv, cfg["device"]), yv, C)[0]["macro_F1"], True)
+        fit_supervised(model, Xtr, lambda M, x, m, b: nn.functional.cross_entropy(
+            M(x, m), yt[b].to(x.device)), cfg, seed, cfg["bs"], val)
         met, pc = classification_metrics(_apply(model, Xte, cfg["device"]), yte, C)
         per_class.setdefault(f"{key}/{kind}", []).append(pc)
         lw = _wavelengths(model)
@@ -669,7 +912,9 @@ def task_anomaly(trajs, encoders, backbones, seeds, cfg):
     d = _geo_disp()
     abl = [k for k in ANOMALY_ABLATIONS if k not in encoders and d is not None
            and not (k == "geo_radial_ts" and d.n_inv == 0)]
-    if len(abl) < len([k for k in ANOMALY_ABLATIONS if k not in encoders]):
+    if not cfg.get("anomaly_ablations", True):       # learning curves: methods only
+        abl = []
+    elif len(abl) < len([k for k in ANOMALY_ABLATIONS if k not in encoders]):
         print("  [anomaly] note: this GEO layout has no "
               + ("displacement channel" if d is None else "radial part")
               + "; the corresponding ablation row is omitted")
@@ -689,8 +934,9 @@ def task_anomaly(trajs, encoders, backbones, seeds, cfg):
     def run(key, kind, seed):
         tok = make_tokenizer(key, "anomaly")
         tok.fit(train)
-        S = Standardiser().fit([tok(t) for t in train], getattr(tok, "raw_cols", None))
-        Xtr = S([tok(t) for t in train])
+        trs = [train[i] for i in budget_indices(len(train), cfg, seed)]
+        S = Standardiser().fit([tok(t) for t in trs], getattr(tok, "raw_cols", None))
+        Xtr = S([tok(t) for t in trs])
         Xte = S([tok(it.traj) for it in items])
         set_seed(seed)              # initial weights from the seed alone
         model = AutoEncoder(tok.dim, kind, z_dim=cfg["z_dim"])
@@ -699,8 +945,8 @@ def task_anomaly(trajs, encoders, backbones, seeds, cfg):
             _, r = M(x, m)
             err = ((r - x) ** 2).mean(-1)
             return (err * m).sum() / m.sum()
-        _fit(model, Xtr, loss, cfg["epochs"], cfg["bs"], cfg["lr"],
-             cfg["device"], seed)
+        _fit(model, Xtr, loss, n_epochs(len(Xtr), cfg, cfg["bs"]), cfg["bs"],
+             cfg["lr"], cfg["device"], seed)
 
         def z_and_err(M, x, m):
             z, r = M(x, m)
@@ -812,11 +1058,15 @@ def run(dataset="geolife", path=None, tasks=TASKS, encoders=MAIN_ENCODERS,
         lr=1e-3, max_traj=20000, min_trips=10, eta_step_m=30.0,
         eta_max_min=180.0, mode_split="user", anomaly_rate=0.28,
         severity=1.0, z_dim=16, k=10, sim_n_test=2000, ablations="none",
+        eta_length_feature=True, eta_split_stops_min=5.0, eta_stop_radius_m=100.0,
         device="cpu", out=None):
     cfg = dict(epochs=epochs, bs=bs, lr=lr, device=device, min_trips=min_trips,
                eta_step_m=eta_step_m, eta_max_min=eta_max_min,
                mode_split=mode_split, anomaly_rate=anomaly_rate,
-               severity=severity, z_dim=z_dim, k=k, sim_n_test=sim_n_test)
+               severity=severity, z_dim=z_dim, k=k, sim_n_test=sim_n_test,
+               eta_length_feature=bool(eta_length_feature),
+               eta_split_stops_min=float(eta_split_stops_min or 0.0),
+               eta_stop_radius_m=float(eta_stop_radius_m))
     from ..ablation import MODES
     if ablations not in MODES:
         raise SystemExit(f"downstream: ablations must be one of {MODES}")
@@ -853,8 +1103,15 @@ def run(dataset="geolife", path=None, tasks=TASKS, encoders=MAIN_ENCODERS,
                 continue
         t0 = time.perf_counter()
         abl = ablation_keys(task, ablations)
-        enc_t = tuple(encoders) + tuple(k for k in ((ABLATION_BASE,) if abl else ())
-                                        if k not in encoders) + tuple(abl)
+        enc_task = tuple(encoders)
+        if task == "similarity":
+            # similarity never uses time or speed (odd/even halves share their
+            # timestamps; halving doubles the step duration), so "+time+speed"
+            # is the same model as its base: run it once
+            enc_task = tuple(k for k in encoders
+                             if not (k.endswith("_ts") and k[:-3] in encoders))
+        enc_t = enc_task + tuple(k for k in ((ABLATION_BASE,) if abl else ())
+                                 if k not in enc_task) + tuple(abl)
         for k in enc_t:
             res["encoders"].setdefault(k, ENCODER_NAMES[k])
         try:
@@ -869,7 +1126,7 @@ def run(dataset="geolife", path=None, tasks=TASKS, encoders=MAIN_ENCODERS,
         # ablation rows live apart from the methods, so the standard figures
         # and tests keep comparing methods only
         ab = {k: grid.pop(k) for k in abl if k in grid}
-        if abl and ABLATION_BASE not in encoders:
+        if abl and ABLATION_BASE not in enc_task:
             ab[ABLATION_BASE] = grid.pop(ABLATION_BASE)
         elif abl:
             ab[ABLATION_BASE] = grid[ABLATION_BASE]

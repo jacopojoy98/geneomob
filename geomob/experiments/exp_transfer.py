@@ -125,6 +125,45 @@ class Domain:
         return np.sort(np.random.default_rng(1000 + seed).permutation(n)[:k])
 
 
+class Pooled:
+    """Several source datasets trained on as one (multi-source transfer).
+    Every trajectory remembers its dataset (`src`), so that `PooledTok` reads
+    it with that dataset's own tokenizer: its own frame and step scale."""
+
+    def __init__(self, domains):
+        self.name = "+".join(d.name for d in domains)
+        self.task, self.domains = domains[0].task, domains
+        self.classes = domains[0].classes
+        self.train, ys = [], []
+        for i, d in enumerate(domains):
+            for t in d.train:
+                t.src = i
+            self.train += d.train
+            if d.y_train is not None:
+                ys.append(np.asarray(d.y_train))
+        self.y_train = np.concatenate(ys) if ys else None
+        self.city, self.test, self.y_test = self.train, [], None
+
+
+class PooledTok:
+    """Dispatches each trajectory to the tokenizer of its source dataset."""
+
+    def __init__(self, toks):
+        object.__setattr__(self, "toks", list(toks))
+
+    @property
+    def dim(self):
+        return self.toks[0].dim
+
+    def __call__(self, traj):
+        return self.toks[getattr(traj, "src", 0)](traj)
+
+    def __getattr__(self, name):
+        if name.startswith("__") or name == "toks":
+            raise AttributeError(name)
+        return getattr(object.__getattribute__(self, "toks")[0], name)
+
+
 def budget_label(b):
     """'50' (trajectories) or '10%' (of the training split)."""
     return f"{int(round(b))}" if b > 1 else f"{100 * b:g}%"
@@ -215,6 +254,7 @@ def train(dom, tok, idx, kind, seed, cfg, init=None, adapt_norm=True):
     """Train on dom.train[idx]; from `init` (a state from another dataset)
     when given. With early stopping (default) a part of idx is held out and
     the best epoch on it is kept. Returns a state dict."""
+    tok = dom.task.wrap(tok)          # travel time: + path length column
     tr, va = _split_budget(idx, seed, cfg)
     trajs = [dom.train[i] for i in tr]
     epochs = cfg["ft_epochs"] if init is not None else cfg["epochs"]
@@ -295,6 +335,7 @@ def score(dom, state, tok, adapt_norm=True, calib=None):
     ETA with `calib` (indices of labelled target training trips): the
     predictions are mapped to minutes by a least-squares line fitted on
     those trips only (two numbers learned from the target, nothing else)."""
+    tok = dom.task.wrap(tok)
     if dom.task.name == "similarity":
         from .exp_similarity import evaluate
         return evaluate(state["model"], tok, dom.test, dom.task.cfg["device"])
@@ -425,6 +466,44 @@ def run_seed(domains, kind, seed, cfg, base_hp, geo_hp, fractions, sim_extras,
                   + "  ".join(f"{budget_label(f)}: {_fmt(pr['finetune'][GPE_ROW][i], T)}/"
                               f"{_fmt(pr['finetune'][GEO_ROW][i], T)}"
                               for i, f in enumerate(fractions)))
+    # 4) multi-source: train on every other dataset at once, each in its own
+    #    frame, and transfer to the one left out
+    if cfg.get("multi_source") and len(names) >= 3:
+        for dst in names:
+            srcs = [n for n in names if n != dst]
+            T = domains[dst]
+            if T.task.name == "mode" and any(domains[n].classes != T.classes
+                                             for n in srcs):
+                continue
+            key = "+".join(srcs) + "→" + dst
+            pr = {"src": "+".join(srcs), "dst": dst, "multi": True,
+                  "sources": srcs, "zero_shot": {}, "finetune": {}}
+            for m in ("gpe", "geo"):
+                with using(hp_of[m]):
+                    t0 = time.perf_counter()
+                    first = _tok_for(m, domains[srcs[0]], sim_extras,
+                                     origin=cfg.get("frame_origin"))
+                    ptoks = [first] + [_tok_for(m, domains[n], sim_extras, src_tok=first)
+                                       for n in srcs[1:]]
+                    P = Pooled([domains[n] for n in srcs])
+                    st = train(P, PooledTok(ptoks), np.arange(len(P.train)), kind,
+                               seed, cfg)
+                    tok = _tok_for(m, T, sim_extras, src_tok=first)
+                    stf = dict(st, _foreign=True)
+                    pr["zero_shot"][rows[m]] = score(T, stf, tok, adapt_norm)
+                    if T.task.name == "eta" and cfg.get("calib_n"):
+                        pr.setdefault("calibrated", {})[rows[m]] = score(
+                            T, stf, tok, adapt_norm,
+                            calib=T.subset(float(cfg["calib_n"]), seed))
+                    pr["finetune"][rows[m]] = []
+                    for f in fractions:
+                        ft = train(T, tok, T.subset(f, seed), kind, seed, cfg,
+                                   init=st, adapt_norm=adapt_norm)
+                        pr["finetune"][rows[m]].append(score(T, ft, tok))
+                print(f"    {key:24s} {m}: zero-shot "
+                      f"{_fmt(pr['zero_shot'][rows[m]], T)}  "
+                      f"({time.perf_counter() - t0:.0f}s)")
+            out["pairs"][key] = pr
     out["token_dims"] = {GPE_ROW: toks[names[0], "gpe"].dim,
                          GEO_ROW: toks[names[0], "geo"].dim}
     if abl:
@@ -678,7 +757,8 @@ def run(datasets=("tdrive", "porto", "roma", "ais", "geolife"), paths=None,
         bs=128, lr=1e-3, ft_lr=None, seeds=(0,), device="cpu", out=None,
         scratch=False, ablations="none", frame_origin="anchor",
         early_stopping=True, stop_val_frac=0.1, min_steps=200, ft_shrink=1.0,
-        ft_noise=0.0, calib_n=50, eta_max_min=180.0,
+        ft_noise=0.0, calib_n=50, eta_max_min=180.0, multi_source=False,
+        eta_length_feature=True, eta_split_stops_min=5.0, eta_stop_radius_m=100.0,
         search=False, space=None, base_config=None, search_method="grid",
         n_trials=20, search_seed=0, search_epochs=None, search_seeds=(0,),
         val_frac=0.2, search_dir=None, resume=True, select_on="in_domain"):
@@ -708,7 +788,10 @@ def run(datasets=("tdrive", "porto", "roma", "ais", "geolife"), paths=None,
                frame_origin=frame_origin, early_stopping=bool(early_stopping),
                stop_val_frac=stop_val_frac, min_steps=int(min_steps or 0),
                ft_shrink=ft_shrink, ft_noise=ft_noise, calib_n=int(calib_n or 0),
-               eta_max_min=eta_max_min)
+               eta_max_min=eta_max_min, multi_source=bool(multi_source),
+               eta_length_feature=bool(eta_length_feature),
+               eta_split_stops_min=float(eta_split_stops_min or 0.0),
+               eta_stop_radius_m=float(eta_stop_radius_m))
     raw, skipped = load_available(
         datasets, paths or {},
         lambda n: ({"n": (n_train or 4 * n_test) + n_test} if n.startswith("synthetic")
@@ -729,7 +812,9 @@ def run(datasets=("tdrive", "porto", "roma", "ais", "geolife"), paths=None,
            "protocol": {k: cfg[k] for k in ("frame_origin", "early_stopping",
                                             "stop_val_frac", "min_steps",
                                             "ft_shrink", "ft_noise", "calib_n",
-                                            "eta_max_min")},
+                                            "eta_max_min", "multi_source",
+                                            "eta_length_feature",
+                                            "eta_split_stops_min")},
            "geo_step_scale": base_hp["encoders"].get("geo_step_scale", "median"),
            "scratch": bool(scratch), "ablations": ablations,
            "methods": {GPE_ROW: "GPE as published: fixed frequency ladder on raw "
@@ -791,6 +876,9 @@ def run(datasets=("tdrive", "porto", "roma", "ais", "geolife"), paths=None,
                                  if v != base_hp[sec].get(k)}
             if info is not None:
                 r["search"] = info
+            if tname == "eta":
+                r["baselines"] = {n: d.task.baselines for n, d in domains.items()
+                                  if getattr(d.task, "baselines", None)}
             r.update(metric=some.metric, higher_is_better=some.higher,
                      datasets=list(domains),
                      n_train={n: len(d.train) for n, d in domains.items()},
@@ -829,12 +917,15 @@ def _summary(res):
 
             def pct(v, f):
                 return 100 * ((v - f) if hi else (f - v)) / max(abs(f), 1e-12)
-            cols = list(r["in_domain"]) + list(r["pairs"])
+            # multi-source pairs have no ablation rows (one model per method)
+            pairs = {k: pr for k, pr in r["pairs"].items()
+                     if all(row in pr["zero_shot"] for row in abl)}
+            cols = list(r["in_domain"]) + list(pairs)
             print(f"    {'':26s}" + "".join(f"{c:>16s}" for c in cols))
             for row in abl:
                 vals = [pct(r["in_domain"][d][row][m], r["in_domain"][d][GEO_ROW][m])
                         for d in r["in_domain"]]
                 vals += [pct(pr["zero_shot"][row][m], pr["zero_shot"][GEO_ROW][m])
-                         for pr in r["pairs"].values()]
+                         for pr in pairs.values()]
                 print(f"    {row[len(GEO_ROW):].strip():26s}"
                       + "".join(f"{v:+16.1f}" for v in vals))

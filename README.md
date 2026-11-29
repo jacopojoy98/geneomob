@@ -54,8 +54,11 @@ N_EXP=7 bash run_experiments.sh      # another numbered run
 ```
 
 Data paths come from `DATA_PORTO`, `DATA_TDRIVE` and `DATA_GEOLIFE` (defaults in
-the script); missing datasets are skipped. Steps, in order, with the question
-each one answers:
+the script); missing datasets are skipped. Two more cities are optional:
+`DATA_SF` (San Francisco taxis, Cabspotting) and `DATA_ROMA` (Rome taxis). When
+set, every step except the search and `gpe_suite` uses them too; a fourth city
+is most useful for transfer (three sources for each target). Steps, in order,
+with the question each one answers:
 
 | step | results file | question |
 |---|---|---|
@@ -63,12 +66,19 @@ each one answers:
 | 2 `gpe_suite` | `gpe_suite.json` | in domain: on GPE's own benchmark, is GEO at least as good? |
 | 3 `downstream` | `downstream_<dataset>.json` | in domain: do movement and time help real tasks? |
 | 4 `robust --scope city --diagnostics` | `robust_city.json` | robustness: does a trained model survive a moved city? |
-| 5 `transfer_suite` | `transfer_suite.json` | transfer: zero-shot, calibrated, few labels, from scratch; channel ablation |
-| 6 `robust --scope trip --ablations drop` | `robust_trip.json` | robustness of the channels themselves; channel ablation |
-| 7 `downstream --encoders geo_ts --backbones lstm --ablations drop` | `ablation/downstream_<dataset>.json` | which channel matters for which task |
-| 8 `relocate` | `relocate.json` | appendix: the city moved to other latitudes |
-| 9 `anomaly` | `anomaly_synthetic.json` | case study: anomaly types aligned to channels |
-| 10 figures | `figures/IMG<n>/`, `.../ablation_in_domain/`, `.../search/` | everything above, `tables.tex`, the search analysis |
+| 5 `transfer_suite --multi-source` | `transfer_suite.json` | transfer: zero-shot, calibrated, few labels, from scratch, from all other datasets at once; channel ablation |
+| 6 `frames` | `frames.json` | where do robustness and transfer come from: the frame or the encoding? |
+| 7 `robust --scope trip --ablations drop` | `robust_trip.json` | robustness of the channels themselves; channel ablation |
+| 8 `downstream --encoders geo_ts --backbones lstm --ablations drop` | `ablation/downstream_<dataset>.json` | which channel matters for which task |
+| 9 `curves` | `curves.json` | sample efficiency: how much training data does each encoding need? |
+| 10 `relocate` | `relocate.json` | appendix: the city moved to other latitudes |
+| 11 `anomaly` | `anomaly_synthetic.json` | case study: anomaly types aligned to channels |
+| 12 figures | `figures/IMG<n>/`, `.../ablation_in_domain/`, `.../search/` | everything above, `tables.tex`, the search analysis |
+
+`--multi-source` is passed when three or more datasets are found. The curves
+are the most expensive new step (datasets x 5 tasks x 7 budgets x 5 seeds x 3
+encoders, most of them small); `encoders = ["gpe", "geo"]` in `[curves]`
+halves it.
 
 - **Resumable.** A step whose results file exists is skipped, so relaunching
   continues an interrupted run; delete a file to redo that step. A failed step
@@ -79,7 +89,7 @@ each one answers:
   `transfer_suite` runs its own search over the same `[search_space]`, selected
   on in-domain and zero-shot validation scores (`select_on = "both"`).
   `TRANSFER_SEARCH=0` uses step 1's settings there too.
-- **Figures.** Steps 2–9 are rendered together. Two runs of the same
+- **Figures.** Steps 2–11 are rendered together. Two runs of the same
   experiment (the two `robust` scopes) get their file name appended, e.g.
   `fig_robust_eta__robust_trip`. The in-domain ablation has its own folder,
   because its results files hold GEO only. `analyze_search.py` (next to the
@@ -482,6 +492,150 @@ Figures:
 similarity-only MRR matrix with spatial GEO. `transfer_suite` is the full
 comparison.
 
+### Multi-source transfer (`--multi-source`)
+
+With three or more datasets, `--multi-source` (`multi_source = true` in
+`[transfer_suite]`) adds, for every target, one model trained on **all the
+other datasets at once** and transferred to the one left out ("all others →
+porto"): zero-shot, calibrated (travel time) and fine-tuned on the same
+budgets as the single-source pairs. Each source keeps its own tokenizer: GEO
+reads every trajectory in the frame of its own dataset (with its step scale
+relative to the first source), GPE reads raw coordinates as always; the
+training batches mix the datasets. This is the protocol that asks whether a
+model can learn what is common to cities rather than one city, and it is
+where an encoding without a frame has the least to hold on to. Cost: one
+training per target and method, plus the fine-tuning budgets.
+
+In the figures, the multi-source pair is one more panel per target ("all
+others → target"), one more column in the appendix grid and one more row
+("all others") in the retention matrix.
+
+**Baselines on the figures.** For travel time, the dotted grey line in each
+target's panels is a least-squares line on path length and departure time
+fitted on the whole target. A transferred model below that line has learned
+something about the route that the length does not tell; above it, the
+length is all it uses. The retention matrix and the summary use the
+calibrated zero-shot score for travel time (raw zero-shot minutes mostly
+measure how different the cities' trip durations are).
+
+## Travel time: what the models see (changed in 0.10.0)
+
+Three changes make travel-time estimation a test of the representation
+rather than of the protocol. They apply to `downstream`, `robust`,
+`relocate`, `transfer_suite`, `frames` and `curves` alike.
+
+- **The path length is an input** (`eta_length_feature = true`). Every
+  sequence model here masks and *averages* its token embeddings (the
+  Transformer has no positional encoding), so the number of tokens, and with
+  it the length of a path resampled every 30 m, is invisible to it. The
+  length is the first thing anyone predicting a travel time looks at, so
+  every encoder (GPE and GEO alike) now gets one extra column,
+  log(1 + km), constant along the trip. `--no-eta-length-feature` restores
+  the old behaviour.
+- **Trips are cut at stops** (`eta_split_stops_min = 5`,
+  `eta_stop_radius_m = 100`). A recording window of a taxi contains waiting
+  at ranks and at lights; the time spent standing is unpredictable from the
+  path and dominated the error on T-Drive. A stay (Li et al. 2008: the
+  object stays within 100 m for at least 5 minutes) now ends a trip and the
+  next trip starts when it moves on; the long-trip cap (`eta_max_min`)
+  applies after the cut. `0` turns it off.
+- **Baselines.** Every travel-time result carries a constant (the training
+  mean) and a least-squares line on log path length, path length and
+  departure hour and weekday (sine/cosine), fitted on exactly the training
+  trips the models get (on each budget in `curves`). They are printed, drawn
+  on the figures and written to `tables.tex`.
+
+Numbers are therefore not comparable with travel-time results of geomob ≤
+0.9.9.
+
+## Frame against encoding (`frames`)
+
+```bash
+python -m geomob.cli frames --config geomob.toml --out results/frames.json
+python -m geomob.figures results/frames.json -o figures
+```
+
+The robustness suites show that GPE in GEO's frame is as invariant as GEO,
+as it must be: any encoder that only sees canonical coordinates is
+invariant. So the frame and the encoding have to be compared deliberately.
+`frames` crosses three encodings of position with two coordinate systems,
+spatial channels only (travel time: plus the path length):
+
+| | raw lon/lat | GEO's frame (re-fitted without labels) |
+|---|---|---|
+| GPE | GPE as published | GPE in GEO's canonical frame |
+| XY | coordinates, min-max over the training city (GPE's XY) | canonical coordinates |
+| GEO | GEO's lattice on raw lon/lat (`geo_coords = "lonlat"`), headings from east | GEO as usual |
+
+(`--encodings ... geo_loc` adds GEO's location lattice alone.) Every row is
+trained once per dataset and task, and scored under five conditions:
+
+- **in domain**;
+- **city moved**: the whole test city translated / rotated (worst over the
+  sweep), framed rows re-fit their frame on the moved city;
+- **trips moved**: every test trip moved on its own (worst over the sweep),
+  where no frame can follow;
+- **zero-shot**: the model applied to every other dataset (framed rows re-fit
+  on it; travel time calibrated on `calib_n` labelled trips), mean over
+  sources;
+- **few-shot**: trained from scratch on `budgets` trajectories (default 50
+  and 200).
+
+Frames use the median origin here (`frame_origin = "median"`), so that a frame
+moves with a moved city.
+
+Figures:
+- **`fig_frames_<task>`**: rows = test dataset, columns = condition; in each
+  panel the encodings side by side, each on raw lon/lat (hollow, left) and in
+  GEO's frame (filled, right). The vertical gap between an encoding's two
+  markers is the effect of the frame; the gaps between filled markers are
+  the effect of the encoding.
+- **`fig_frames_summary`**: the GEO-vs-GPE gap split into its parts, per task
+  and condition, averaged over datasets: frame effect for each encoding (raw
+  → GEO frame), encoding effect in each coordinate system (GPE → GEO), and
+  GEO against GPE as published. `k/n` = datasets where the change is
+  positive.
+- A table per task in `tables.tex`.
+
+How to read it: if GEO's advantage under moved cities and transfer is all in
+the frame rows, the contribution is the canonical frame (and should be
+claimed as such: it gives GPE the same robustness). If the encoding rows are
+positive too, especially under **trips moved** (no frame) and
+**zero-shot**, the lattice and the displacement channel add something
+beyond the frame. Either outcome is reportable; the experiment makes the
+claim precise.
+
+## Learning curves (`curves`)
+
+```bash
+python -m geomob.cli curves --config geomob.toml --out results/curves.json
+python -m geomob.figures results/curves.json -o figures
+```
+
+Every downstream task (similarity, trajectory-user linking, travel time,
+mode detection, anomaly detection) trained from scratch on growing numbers of
+training trajectories (`budgets`, default 50, 100, 200, 500, 1000, 5000, plus
+the whole training split with `include_all = true` / `--all`), five seeds,
+the same test set throughout. Splits, models and metrics are those of
+`downstream`; small budgets get the transfer protocol: each run keeps its
+best epoch on a validation part of its own budget (10 %, 8 to 1000
+trajectories; not for anomaly detection, which has no labels to validate on)
+and takes at least `min_steps` (200) optimisation steps. The baselines are
+refitted on each budget (travel time: the line on path length and departure;
+mode detection: hand-crafted kinematics + logistic regression), so every
+curve has its reference.
+
+Figures:
+- **`fig_curves_<task>`**: one panel per dataset, the metric against the
+  number of training trajectories (log scale), one line per encoder (band ±1
+  std over seeds), baselines in grey.
+- **`fig_curves_summary`**: GEO against GPE at every budget, every task and
+  dataset, as a signed relative change (+ = GEO better); `*` and bold mark
+  gaps larger than one standard deviation over seeds.
+- Tables in `tables.tex`: every number, and how much training data GPE needs
+  to reach GEO's score at each budget (a multiple of that budget, by
+  log-linear interpolation of GPE's curve).
+
 ## Channel ablation: which channel matters for which task (`--ablations`)
 
 `downstream`, `robust` and `transfer_suite` all take
@@ -491,8 +645,17 @@ comparison.
 - `only`: GEO with one channel alone ("GEO (full): location only", ...)
 - `both`: all of the above
 
-The channels are location, step length (radial), heading (angular), speed
-and time. Only the channels the task's GEO has are ablated: travel-time
+The channels are location, step length (radial), heading (angular), speed,
+step duration and time. Step duration is the second half of the speed
+channel (SpeedGEO encodes each step's speed and its duration, i.e. the
+sampling interval); it is ablated on its own because the sampling interval
+is mostly a property of the recording device, so a model can use it to
+recognise devices rather than behaviour (GeoLife users log every 1 to 5 s,
+T-Drive taxis every few minutes). If "− step duration" costs
+trajectory-user linking much more than it costs mode detection, that is what
+is happening. Since 0.10.0 "− speed" removes speed proper only (before, it
+removed both halves at once). `speed_step_duration = false` in `[encoders]` removes it from
+GEO altogether. Only the channels the task's GEO has are ablated: travel-time
 estimation has no speed (and time is the departure time only); similarity
 has no time and no speed (unless `robust`/`transfer_suite` are given
 `--similarity-extras`).
@@ -867,10 +1030,20 @@ export DATA_TDRIVE=/data/tdrive/release/taxi_log_2008_by_id
 export DATA_GEOLIFE=/data/Geolife            # any level at or above 'Data'
 
 export DATA_ROMA=/data/roma/taxi_february.txt  # CRAWDAD roma/taxi
+export DATA_SF=/data/cabspottingdata          # CRAWDAD epfl/mobility (new_*.txt)
 export DATA_AIS=/data/ais/AIS_2024_01_01.csv   # marinecadastre.gov
 ```
 
-All six corpora plus your own CSV go through one interface, and three things
+San Francisco (`sf`) reads the Cabspotting directory: one `new_<cab>.txt` per
+cab, lines `latitude longitude occupied unix_time`, newest first. Times
+become San Francisco wall-clock time; a trajectory also ends when a passenger
+gets in or out (`split_on_occupancy`), so occupied stretches are passenger
+trips, and the cab id is the user id. Fixes come about every minute, between
+Porto's 15 s and T-Drive's few minutes. A few fixes lie far outside the city;
+`[filters] sf = [-122.55, 37.6, -122.35, 37.82]` keeps San Francisco and the
+northern Peninsula.
+
+All seven corpora plus your own CSV go through one interface, and three things
 are now handled uniformly across them:
 
 * **user ids** on every loader (GeoLife directory, T-drive file, Porto
@@ -1205,6 +1378,8 @@ caption and label for each one.
 | `fig_anomaly_orientation` | anomaly | the 45° vs 90° orientation control |
 | `fig_lambda` | lambda | HR@k vs λ per time channel, plus period-shift drift |
 | `fig_tul` | tul | user-linking accuracy vs the majority baseline |
+| `fig_frames_<task>`, `fig_frames_summary` | frames | frame against encoding, per condition; the GEO-vs-GPE gap split into frame and encoding |
+| `fig_curves_<task>`, `fig_curves_summary` | curves | learning curves with refitted baselines; GEO vs GPE at every budget |
 
 Style lives in one place, `geomob/figures/style.py`: single- and double-column
 widths, the Okabe-Ito palette (distinguishable under the common forms of colour

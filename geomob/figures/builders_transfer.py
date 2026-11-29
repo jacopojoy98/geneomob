@@ -70,11 +70,43 @@ def _cal_tick(res):
     return f"calib.\n({n} trips)" if n else "calib."
 
 
+def _zs_cells(pr, tname):
+    """Zero-shot cells to compare across datasets: for travel time the
+    calibrated ones (raw zero-shot minutes mostly measure how different the
+    cities' trip durations are)."""
+    if tname == "eta" and pr.get("calibrated"):
+        return pr["calibrated"]
+    return pr["zero_shot"]
+
+
+def _multi_key(r, dst):
+    return next((k for k, pr in r["pairs"].items()
+                 if pr.get("multi") and pr["dst"] == dst), None)
+
+
+def _pair_title(pr):
+    if pr.get("multi"):
+        return f"all others → {pr['dst']}"
+    return f"{pr['src']} → {pr['dst']}"
+
+
+BASE_ROW = "length+departure linear"
+
+
+def _baseline(r, dst, m):
+    b = (r.get("baselines") or {}).get(dst, {}).get(BASE_ROW)
+    return b.get(m) if isinstance(b, dict) else None
+
+
 def _xlabel(res, r):
     fr, _ = _budget_ticks(res, r)
-    if fr and all(f > 1 for f in fr if f != 1.0):
-        return "target trajectories used for fine-tuning (or % of the training split)"
-    return "target training data used"
+    counts = [f for f in fr if f > 1]
+    shares = [f for f in fr if f <= 1]
+    if counts and not shares:
+        return "target trajectories used for fine-tuning"
+    if counts:
+        return "target training data used for fine-tuning (trajectories, or % of the split)"
+    return "share of the target's training split used for fine-tuning"
 
 
 # --------------------------------------------------------------------------
@@ -86,7 +118,9 @@ def _fig_curves(res, tname, kind, r):
     m, hi = r["metric"], r["higher_is_better"]
     n = len(names)
     cal = _has_cal(r)
-    fig, axes = plt.subplots(n, n, squeeze=False,
+    multi = any(pr.get("multi") for pr in r["pairs"].values())
+    cols = list(names) + (["all others"] if multi else [])
+    fig, axes = plt.subplots(n, len(cols), squeeze=False,
                              figsize=(WIDTH_2COL, 1.55 * n + 1.25), sharey="row")
     n0 = 2 if cal else 1                                # zero-shot (+ calibrated)
     x_ft = np.arange(len(fr) + n0, dtype=float)         # 0 = zero-shot
@@ -94,7 +128,7 @@ def _fig_curves(res, tname, kind, r):
     ticks = ["zero-\nshot"] + ([_cal_tick(res)] if cal else []) + blabels
     for i, dst in enumerate(names):
         ind = r["in_domain"][dst]
-        for j, src in enumerate(names):
+        for j, src in enumerate(cols):
             ax = axes[i][j]
             ax.grid(axis="y", color="0.9", lw=0.5)
             ax.set_axisbelow(True)
@@ -119,7 +153,8 @@ def _fig_curves(res, tname, kind, r):
                 ax.text(0.03, 0.95, "no transfer:\ntarget only", transform=ax.transAxes,
                         fontsize=5.8, va="top", color="0.35")
             else:
-                pr = r["pairs"].get(f"{src}→{dst}")
+                pr = r["pairs"].get(_multi_key(r, dst) if src == "all others"
+                                    else f"{src}→{dst}")
                 if pr is None:
                     ax.text(0.5, 0.5, "skipped", transform=ax.transAxes,
                             ha="center", fontsize=6, color="0.5")
@@ -148,12 +183,15 @@ def _fig_curves(res, tname, kind, r):
             for row in (GPE, GEO):           # trained on the whole target
                 ax.axhline(ind[row][m], color=STYLE[row]["color"], lw=0.7, ls="--",
                            alpha=0.7, zorder=0)
+            b = _baseline(r, dst, m)
+            if b is not None:
+                ax.axhline(b, color="0.35", lw=0.8, ls=(0, (1, 1.5)), zorder=0)
             ax.axvline(n0 - 0.5, color="0.6", lw=0.6)
             ax.set_xlim(-0.5, len(fr) + n0 - 0.5)
             ax.set_xticks(x_ft)
             ax.set_xticklabels(ticks, fontsize=5.6)
             ax.tick_params(axis="y", labelsize=6)
-            if i == n - 1:
+            if i == n - 1 and j == len(cols) // 2:
                 ax.set_xlabel(_xlabel(res, r), fontsize=6)
     from matplotlib.lines import Line2D
     h = [Line2D([], [], color=STYLE[GPE]["color"], marker="o", lw=1.6,
@@ -169,6 +207,9 @@ def _fig_curves(res, tname, kind, r):
     if any(DIAG in pr["zero_shot"] for pr in r["pairs"].values()):
         h.append(Line2D([], [], color=STYLE[DIAG]["color"], marker="s", mfc="white",
                         ls="none", label="GEO zero-shot, frame left at the source"))
+    if r.get("baselines"):
+        h.append(Line2D([], [], color="0.35", ls=(0, (1, 1.5)), lw=0.8,
+                        label="line on path length + departure (whole target)"))
     ns = _ns(res)
     t = TASK_NAME.get(tname, tname).replace(" (control)", "")
     fig.suptitle(f"Transfer across datasets, {t} ({kind})"
@@ -203,7 +244,8 @@ def _fig_main(res, tname, kind, r, metric=None):
     m, hi = (metric, True) if metric else (r["metric"], r["higher_is_better"])
     fr, blabels = _budget_ticks(res, r)
     cal = _has_cal(r) and metric is None
-    srcs = {t: [s for s in names if s != t and f"{s}\u2192{t}" in r["pairs"]]
+    srcs = {t: [f"{s}\u2192{t}" for s in names if s != t and f"{s}\u2192{t}" in r["pairs"]]
+               + ([_multi_key(r, t)] if _multi_key(r, t) else [])
             for t in names}
     targets = [t for t in names if srcs[t]]
     ncol = max(len(v) for v in srcs.values())
@@ -221,8 +263,7 @@ def _fig_main(res, tname, kind, r, metric=None):
             if j >= len(srcs[dst]):
                 ax.axis("off")
                 continue
-            src = srcs[dst][j]
-            pr = r["pairs"][f"{src}\u2192{dst}"]
+            pr = r["pairs"][srcs[dst][j]]
             for k, row in enumerate((GPE, GEO)):
                 st = dict(MAIN[row])
                 mfc = st.pop("mfc", st["color"])
@@ -243,14 +284,18 @@ def _fig_main(res, tname, kind, r, metric=None):
                             fmt=st["marker"], ms=4.2, color=st["color"], mfc=mfc,
                             mec=st["color"], mew=0.9, capsize=1.5, elinewidth=0.8,
                             zorder=4)
+            b = _baseline(r, dst, m)
+            if b is not None:
+                ax.axhline(b, color="0.35", lw=0.8, ls=(0, (1, 1.5)), zorder=0,
+                           label="line on path length + departure (whole target)")
             ax.axvline(0.5, color="0.6", lw=0.6)
             ax.set_xlim(-0.6, len(fr) + n0 + 0.5)
             ax.set_xticks(np.r_[0.0, x])
             ax.set_xticklabels(ticks, fontsize=5.6 if cal else 6)
             ax.grid(axis="y", color="0.9", lw=0.5)
             ax.set_axisbelow(True)
-            ax.set_title(f"{src} \u2192 {dst}", fontsize=7.5)
-            if i == len(targets) - 1:
+            ax.set_title(_pair_title(pr), fontsize=7.5)
+            if i == len(targets) - 1 and j == ncol // 2:
                 ax.set_xlabel(_xlabel(res, r), fontsize=6)
             if j == 0:
                 arrow = r"$\uparrow$" if hi else r"$\downarrow$"
@@ -288,19 +333,23 @@ def fig_transfer_matrix(res):
     for b, (tname, kind, r) in enumerate(blocks):
         names, m, hi = r["datasets"], r["metric"], r["higher_is_better"]
         n = len(names)
-        R = {row: np.full((n, n), np.nan) for row in (GPE, GEO)}
-        for i, src in enumerate(names):
+        multi = any(pr.get("multi") for pr in r["pairs"].values())
+        srcs = list(names) + (["all others"] if multi else [])
+        R = {row: np.full((len(srcs), n), np.nan) for row in (GPE, GEO)}
+        for i, src in enumerate(srcs):
             for j, dst in enumerate(names):
                 for row in (GPE, GEO):
                     if src == dst:
                         R[row][i, j] = 100.0
                         continue
-                    pr = r["pairs"].get(f"{src}→{dst}")
+                    pr = r["pairs"].get(_multi_key(r, dst) if src == "all others"
+                                        else f"{src}→{dst}")
                     if pr:
                         R[row][i, j] = _retention(r["in_domain"][dst][row][m],
-                                                  pr["zero_shot"][row][m], hi)
+                                                  _zs_cells(pr, tname)[row][m], hi)
         D = R[GEO] - R[GPE]
-        lim = np.nanmax(np.abs(D[~np.eye(n, dtype=bool)])) if n > 1 else 1.0
+        offd = np.array([[src != dst for dst in names] for src in srcs])
+        lim = np.nanmax(np.abs(D[offd])) if offd.any() else 1.0
         lim = max(lim if np.isfinite(lim) else 1.0, 1.0)
         panels = [(R[GPE], "GPE as published", "cividis", 0, 100),
                   (R[GEO], "GEO, all channels", "cividis", 0, 100),
@@ -308,15 +357,15 @@ def fig_transfer_matrix(res):
         for c, (A, ttl, cmap, lo, hi_) in enumerate(panels):
             ax = axes[b][c]
             A = A.copy()
-            np.fill_diagonal(A, np.nan)          # the diagonal is 100 by definition
+            A[~offd] = np.nan                    # the diagonal is 100 by definition
             cm = plt.get_cmap(cmap).copy()
             cm.set_bad("0.92")
             im = ax.imshow(np.clip(A, lo, hi_) if c < 2 else A, cmap=cm,
-                           vmin=lo, vmax=hi_)
-            for i in range(n):
+                           vmin=lo, vmax=hi_, aspect="auto")
+            for i in range(len(srcs)):
                 for j in range(n):
                     v = A[i, j]
-                    if i == j:
+                    if not offd[i, j]:
                         txt = "in\ndomain"
                     elif np.isnan(v):
                         txt = ""
@@ -325,16 +374,18 @@ def fig_transfer_matrix(res):
                     frac = (v - lo) / (hi_ - lo) if np.isfinite(v) else 0.5
                     dark = (frac < 0.45) if c < 2 else (abs(v) > 0.6 * lim if np.isfinite(v) else False)
                     ax.text(j, i, txt, ha="center", va="center",
-                            fontsize=5.2 if i == j else 6.3,
-                            color="0.45" if i == j else ("white" if dark else "black"))
+                            fontsize=5.2 if not offd[i, j] else 6.3,
+                            color="0.45" if not offd[i, j] else ("white" if dark else "black"))
             ax.grid(False)
             ax.set_xticks(range(n))
             ax.set_xticklabels(names, fontsize=6, rotation=30, ha="right")
-            ax.set_yticks(range(n))
-            ax.set_yticklabels(names if c == 0 else [], fontsize=6)
+            ax.set_yticks(range(len(srcs)))
+            ax.set_yticklabels(srcs if c == 0 else [], fontsize=6)
             if c == 0:
                 ax.set_ylabel(f"{TASK_NAME.get(tname, tname).replace(' (control)', '')}"
-                              f"\n({kind}, {m})\nsource", fontsize=6.5)
+                              f"\n({kind}, {m}"
+                              + (", calibrated" if tname == "eta" and _has_cal(r) else "")
+                              + ")\nsource", fontsize=6.5)
             if b == len(blocks) - 1:
                 ax.set_xlabel("target", fontsize=6.5)
             if b == 0:
@@ -356,7 +407,9 @@ def fig_transfer_summary(res):
     for tname, kind, r in _items(res):
         for key, pr in r["pairs"].items():
             d = {"metric": r["metric"], "higher_is_better": r["higher_is_better"],
-                 "ref": r["in_domain"][pr["dst"]], "zs": pr["zero_shot"]}
+                 "ref": r["in_domain"][pr["dst"]], "zs": _zs_cells(pr, tname)}
+            if pr.get("multi"):
+                key = f"all others→{pr['dst']}"
             panels.setdefault(tname, []).append((key, kind, d))
     if not panels:
         return None
@@ -371,7 +424,7 @@ def fig_transfer_summary(res):
 
     return _dumbbells(res, items, "fig_transfer_suite_summary",
                       "Transfer across datasets: in domain vs zero-shot",
-                      worst_label="zero-shot from the source dataset",
+                      worst_label="zero-shot from the source (travel time: calibrated)",
                       in_label="trained on the target (in domain)",
                       panels=panels, pair_fn=pair_fn,
                       task_names={"similarity": "trajectory similarity"})
@@ -442,7 +495,9 @@ def tex_transfer(res):
                 if cal:
                     cv = pr.get("calibrated", {}).get(row, {}).get(m)
                     cols = [f"{cv:.3f}" if cv is not None else "--"] + cols
-                lines.append((f"{_tx(pr['src'])}$\\to${_tx(pr['dst'])}" if i == 0 else "")
+                src_l = (f"all others ({_tx(', '.join(pr.get('sources', [])))})"
+                         if pr.get("multi") else _tx(pr["src"]))
+                lines.append((f"{src_l}$\\to${_tx(pr['dst'])}" if i == 0 else "")
                              + f" & {_tx(SHORT[row])} & {ind:.3f} & {zs:.3f} & "
                              + f"{ch:+.1f}" + "".join(f" & {c}" for c in cols) + r" \\")
             lines.append(r"\midrule")

@@ -1,9 +1,11 @@
-# geomob configuration for run_experiments.sh (geomob 0.9.9).
+# geomob configuration for run_experiments.sh (geomob 0.10.0).
 # Changed from your file: three seeds; GeoLife box on; similarity without time
 # or speed in every suite; location share 116 (step length kept); a 3 x 3
 # search over location share and longest location wavelength; transfer_suite
-# with the from-scratch baseline, diagnostics, channel ablation, and its own
-# search selected on in-domain AND zero-shot scores.
+# with the from-scratch baseline, diagnostics, channel ablation, its own
+# search selected on in-domain AND zero-shot scores, and multi-source transfer.
+# New in 0.10.0: travel time with the path length as an input and trips cut at
+# stops; [frames] (frame against encoding) and [curves] (learning curves).
 # geomob configuration file (TOML).
 # Use with:  python -m geomob.cli <command> --config this_file.toml
 # Precedence: built-in defaults < [common] < [<command>] < command-line flags.
@@ -18,6 +20,8 @@
 # tdrive = "/path/to/tdrive"
 # geolife = "/path/to/geolife"
 # roma = "/path/to/roma"
+# San Francisco taxis (Cabspotting): the directory with the new_<cab>.txt files
+# sf = "/path/to/cabspottingdata"
 # ais = "/path/to/ais"
 # csv = "/path/to/csv"
 
@@ -28,13 +32,24 @@
 # e.g. GeoLife contains trips far from Beijing; this keeps the city itself:
 geolife = [115.9, 39.6, 116.9, 40.3]
 # tdrive = [115.9, 39.6, 116.9, 40.3]
+# San Francisco and the Peninsula (Cabspotting has a few fixes far outside):
+# sf = [-122.55, 37.6, -122.35, 37.82]
+# Rome inside the ring road and a bit beyond:
+# roma = [12.30, 41.75, 12.70, 42.05]
 
 [common]
 # applied to every command that has the option
 device = "cuda"
 # three seeds: the paired tests and the error bars need them
-# (the search has its own seeds in [search])
+# (the search has its own seeds in [search]; [curves] uses five)
 seeds = [0, 1, 2]
+# travel time (every command that has it): the path length is an input of
+# every encoder (mean pooling hides it otherwise), and trajectories are cut
+# into trips at stops of 5+ minutes within 100 m (T-Drive's windows contain
+# waiting time that no path can explain). Both are the defaults; listed here
+# because they change the travel-time numbers against geomob <= 0.9.9.
+eta_length_feature = true
+eta_split_stops_min = 5.0
 
 [model]
 # width of every sequence model (LSTM / Transformer / GNN)
@@ -90,6 +105,12 @@ frame_anchors = {}
 frame_anchor_radius_km = 75.0
 # median: when GEO's frame is re-fitted on ANOTHER corpus (transfer_suite), its displacement channel reads every step in units of that corpus' median step, rescaled to the training corpus, which undoes differences in sampling interval and city scale (e.g. T-Drive ~3 min vs Porto 15 s); no effect in domain or under rigid motions. none: raw metres
 geo_step_scale = "median"
+# the speed channel also encodes each step's duration, i.e. the sampling
+# interval: mostly a property of the recording device (GeoLife users log every
+# 1-5 s, T-Drive taxis every ~3 min). The ablations show it as
+# "- step duration": if removing it costs trajectory-user linking a lot, the
+# model identifies devices, not people. false = speed only.
+speed_step_duration = true
 # coordinates of GEO's toroidal (location) part: metric (metres in the local frame) or lonlat (raw longitude/latitude, like GPE, with GEO's wavelengths)
 geo_coords = "metric"
 # GEO wavelengths trained with the model instead of fixed: none, loc (location), disp (radial), both. They start on the lam_min..lam_max ladder; equivariance is kept for any value
@@ -524,3 +545,46 @@ select_on = "both"
 # search_dir =
 # ignore search trials already in trials.jsonl
 # no_resume = false
+# also train one model on all datasets but one (each read in its own frame)
+# and transfer it to the one left out; needs three or more datasets
+multi_source = true
+
+[frames]
+# frame against encoding: GPE / raw coordinates (XY) / GEO, each on raw
+# lon/lat and in GEO's frame; scored in domain, with the city moved, with trips
+# moved, zero-shot to the other datasets and few-shot. run_experiments.sh
+# passes the datasets it finds.
+# datasets = ["tdrive", "porto", "geolife"]
+tasks = ["similarity", "eta", "mode"]
+# add "geo_loc" for GEO's location lattice alone (no movement channels)
+encodings = ["gpe", "xy", "geo"]
+# kinds = ["lstm"]
+# few-shot: numbers of training trajectories (from scratch)
+budgets = [50, 200]
+# translations (km), rotations (degrees) and both, for the moved conditions
+shifts_km = [1.0, 10.0, 100.0, 1000.0]
+angles = [15.0, 45.0, 90.0]
+combined = ["10:30", "100:45"]
+# median: the frame moves with a moved city (an anchor would not)
+frame_origin = "median"
+# min_steps = 200
+# calib_n = 50
+# n_test = 2000
+# epochs = 5
+
+[curves]
+# learning curves in domain: every task trained from scratch on growing
+# numbers of training trajectories, same test set throughout
+# datasets = ["tdrive", "porto", "geolife"]
+tasks = ["similarity", "tul", "eta", "mode", "anomaly"]
+# GPE as published, GEO with the same (spatial) channels, GEO with every
+# channel; ["gpe", "geo"] halves the cost
+encoders = ["gpe", "geo", "geo_ts"]
+budgets = [50, 100, 200, 500, 1000, 5000]
+# also the whole training split
+include_all = true
+# kind = "lstm"
+# five seeds: small budgets are noisy
+seeds = [0, 1, 2, 3, 4]
+# epochs = 10
+# min_steps = 200
