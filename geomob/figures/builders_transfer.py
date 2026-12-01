@@ -278,6 +278,13 @@ def _fig_main(res, tname, kind, r, metric=None):
                     e = np.array([c.get(m + "_std", 0.0) for c in cells])
                     ax.fill_between(x, y - e, y + e, color=st["color"], alpha=0.13,
                                     lw=0, zorder=1)
+                fl = (pr.get("finetune_last") or {}).get(row)
+                if fl:                                # only the last layer tuned
+                    xl = x[len(cells) - len(fl):]
+                    ax.plot(xl, [c.get(m, np.nan) for c in fl], ls="--", lw=1.1,
+                            marker="D", ms=3.2, color=st["color"], mfc="white",
+                            mec=st["color"], mew=0.9, zorder=3,
+                            label=f"{'GPE' if row == GPE else 'GEO'}: only the last layer fine-tuned")
                 c0 = ind[row]                         # trained on the target
                 ax.errorbar([(k - 0.5) * 0.12], [c0.get(m, np.nan)],
                             yerr=[c0.get(m + "_std", 0.0)],

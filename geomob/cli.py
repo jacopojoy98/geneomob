@@ -18,6 +18,30 @@
 from __future__ import annotations
 
 import argparse
+
+if not hasattr(argparse, "BooleanOptionalAction"):   # Python < 3.9
+    class _BooleanOptionalAction(argparse.Action):
+        """--flag / --no-flag (backport of argparse.BooleanOptionalAction)."""
+
+        def __init__(self, option_strings, dest, default=None, type=None,
+                     choices=None, required=False, help=None, metavar=None):
+            opts = []
+            for o in option_strings:
+                opts.append(o)
+                if o.startswith("--"):
+                    opts.append("--no-" + o[2:])
+            super().__init__(option_strings=opts, dest=dest, nargs=0,
+                             default=default, type=type, choices=choices,
+                             required=required, help=help, metavar=metavar)
+
+        def __call__(self, parser, namespace, values, option_string=None):
+            if option_string in self.option_strings:
+                setattr(namespace, self.dest, not option_string.startswith("--no-"))
+
+        def format_usage(self):
+            return " | ".join(self.option_strings)
+
+    argparse.BooleanOptionalAction = _BooleanOptionalAction
 import sys
 
 
@@ -562,7 +586,7 @@ def main(argv=None):
                     help="zero-shot: keep the SOURCE token standardisation "
                          "instead of re-fitting it on the target's unlabelled "
                          "tokens")
-    ts.add_argument("--diagnostics", action="store_true",
+    ts.add_argument("--diagnostics", action=argparse.BooleanOptionalAction, default=False,
                     help="zero-shot also with GEO's frame left at the source city")
     ts.add_argument("--n-train", type=int, default=None)
     ts.add_argument("--n-test", type=int, default=2000)
@@ -576,7 +600,10 @@ def main(argv=None):
                     help="fine-tuning learning rate (default: --lr)")
     ts.add_argument("--seeds", type=int, nargs="+", default=[0])
     eta_opts(ts)
-    ts.add_argument("--multi-source", action="store_true",
+    ts.add_argument("--ft-layers", default="all", choices=["all", "both"],
+                    help="all: fine-tune the whole model (default); both: also "
+                         "fine-tune only its last linear layer on the same budgets")
+    ts.add_argument("--multi-source", action=argparse.BooleanOptionalAction, default=False,
                     help="also train one model on all datasets but one (each in "
                          "its own frame) and transfer it to the one left out; "
                          "needs three or more datasets")
@@ -585,11 +612,11 @@ def main(argv=None):
     ts.add_argument("--ablations", default="none", choices=["none", "drop", "only", "both"],
                     help="also train GEO with channels removed (in domain and "
                          "zero-shot; one training per dataset and variant)")
-    ts.add_argument("--scratch", action="store_true",
+    ts.add_argument("--scratch", action=argparse.BooleanOptionalAction, default=False,
                     help="also train fresh models on each fraction of the target "
                          "(the from-scratch baseline; costs one training per "
                          "dataset x fraction x method)")
-    ts.add_argument("--search", action="store_true",
+    ts.add_argument("--search", action=argparse.BooleanOptionalAction, default=False,
                     help="tune GEO first: one configuration per task and model, "
                          "shared by all datasets, chosen on validation splits "
                          "(values to try: [search_space])")
@@ -896,7 +923,7 @@ def _dispatch(args):
                    stop_val_frac=args.stop_val_frac, min_steps=args.min_steps,
                    ft_shrink=args.ft_shrink, ft_noise=args.ft_noise,
                    calib_n=args.calib_n, eta_max_min=args.eta_max_min,
-                   multi_source=args.multi_source,
+                   multi_source=args.multi_source, ft_layers=args.ft_layers,
                    eta_length_feature=args.eta_length_feature,
                    eta_split_stops_min=args.eta_split_stops_min,
                    eta_stop_radius_m=args.eta_stop_radius_m,

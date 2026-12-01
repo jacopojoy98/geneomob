@@ -250,10 +250,25 @@ class _Best:
         return model
 
 
-def train(dom, tok, idx, kind, seed, cfg, init=None, adapt_norm=True):
+def _freeze_all_but_last(model):
+    """Last-layer fine-tuning: only the last linear layer of the model (the
+    regression / class output of a head, the output projection of a
+    similarity encoder) keeps learning; everything else is frozen. Batch-norm
+    statistics still follow the target data (they are not parameters)."""
+    import torch.nn as nn
+    last = [m for m in model.modules() if isinstance(m, nn.Linear)][-1]
+    for p in model.parameters():
+        p.requires_grad_(False)
+    for p in last.parameters():
+        p.requires_grad_(True)
+    return model
+
+
+def train(dom, tok, idx, kind, seed, cfg, init=None, adapt_norm=True, layers="all"):
     """Train on dom.train[idx]; from `init` (a state from another dataset)
     when given. With early stopping (default) a part of idx is held out and
-    the best epoch on it is kept. Returns a state dict."""
+    the best epoch on it is kept. layers="last" fine-tunes only the last
+    linear layer of `init`'s model. Returns a state dict."""
     tok = dom.task.wrap(tok)          # travel time: + path length column
     tr, va = _split_budget(idx, seed, cfg)
     trajs = [dom.train[i] for i in tr]
@@ -266,6 +281,8 @@ def train(dom, tok, idx, kind, seed, cfg, init=None, adapt_norm=True):
         model = copy.deepcopy(init["model"]) if init is not None else None
         if model is not None:
             _shrink_perturb(model, cfg, seed)
+            if layers == "last":
+                _freeze_all_but_last(model)
         vt = [dom.train[i] for i in va]
         best = (_Best(lambda M: evaluate(M, tok, vt, dev)["MRR"], True, epochs)
                 if len(vt) else None)
@@ -294,6 +311,8 @@ def train(dom, tok, idx, kind, seed, cfg, init=None, adapt_norm=True):
     else:
         model = copy.deepcopy(init["model"])
         _shrink_perturb(model, cfg, seed)
+        if layers == "last":
+            _freeze_all_but_last(model)
         mu, sd = init["mu"], init["sd"]
         if eta:
             # target labels are in use from here on, so they set the scale
@@ -451,6 +470,12 @@ def run_seed(domains, kind, seed, cfg, base_hp, geo_hp, fractions, sim_extras,
                         ft = train(T, tok, T.subset(f, seed), kind, seed, cfg,
                                    init=states[src, m], adapt_norm=adapt_norm)
                         pr["finetune"][rows[m]].append(score(T, ft, tok))
+                    if cfg.get("ft_layers") == "both":
+                        pr.setdefault("finetune_last", {})[rows[m]] = [
+                            score(T, train(T, tok, T.subset(f, seed), kind, seed, cfg,
+                                           init=states[src, m], adapt_norm=adapt_norm,
+                                           layers="last"), tok)
+                            for f in fractions]
             for m in abl:                       # ablations: zero-shot only
                 with using(hp_of[m]):
                     tok = _tok_for(m, T, sim_extras, src_tok=toks[src, m])
@@ -466,6 +491,12 @@ def run_seed(domains, kind, seed, cfg, base_hp, geo_hp, fractions, sim_extras,
                   + "  ".join(f"{budget_label(f)}: {_fmt(pr['finetune'][GPE_ROW][i], T)}/"
                               f"{_fmt(pr['finetune'][GEO_ROW][i], T)}"
                               for i, f in enumerate(fractions)))
+            if pr.get("finetune_last"):
+                fl = pr["finetune_last"]
+                print(f"    {'':18s} last layer only (GPE/GEO) "
+                      + "  ".join(f"{budget_label(f)}: {_fmt(fl[GPE_ROW][i], T)}/"
+                                  f"{_fmt(fl[GEO_ROW][i], T)}"
+                                  for i, f in enumerate(fractions)))
     # 4) multi-source: train on every other dataset at once, each in its own
     #    frame, and transfer to the one left out
     if cfg.get("multi_source") and len(names) >= 3:
@@ -500,6 +531,12 @@ def run_seed(domains, kind, seed, cfg, base_hp, geo_hp, fractions, sim_extras,
                         ft = train(T, tok, T.subset(f, seed), kind, seed, cfg,
                                    init=st, adapt_norm=adapt_norm)
                         pr["finetune"][rows[m]].append(score(T, ft, tok))
+                    if cfg.get("ft_layers") == "both":
+                        pr.setdefault("finetune_last", {})[rows[m]] = [
+                            score(T, train(T, tok, T.subset(f, seed), kind, seed, cfg,
+                                           init=st, adapt_norm=adapt_norm,
+                                           layers="last"), tok)
+                            for f in fractions]
                 print(f"    {key:24s} {m}: zero-shot "
                       f"{_fmt(pr['zero_shot'][rows[m]], T)}  "
                       f"({time.perf_counter() - t0:.0f}s)")
@@ -757,7 +794,7 @@ def run(datasets=("tdrive", "porto", "roma", "ais", "geolife"), paths=None,
         bs=128, lr=1e-3, ft_lr=None, seeds=(0,), device="cpu", out=None,
         scratch=False, ablations="none", frame_origin="anchor",
         early_stopping=True, stop_val_frac=0.1, min_steps=200, ft_shrink=1.0,
-        ft_noise=0.0, calib_n=50, eta_max_min=180.0, multi_source=False,
+        ft_noise=0.0, calib_n=50, eta_max_min=180.0, multi_source=False, ft_layers="all",
         eta_length_feature=True, eta_split_stops_min=5.0, eta_stop_radius_m=100.0,
         search=False, space=None, base_config=None, search_method="grid",
         n_trials=20, search_seed=0, search_epochs=None, search_seeds=(0,),
@@ -789,6 +826,7 @@ def run(datasets=("tdrive", "porto", "roma", "ais", "geolife"), paths=None,
                stop_val_frac=stop_val_frac, min_steps=int(min_steps or 0),
                ft_shrink=ft_shrink, ft_noise=ft_noise, calib_n=int(calib_n or 0),
                eta_max_min=eta_max_min, multi_source=bool(multi_source),
+               ft_layers=str(ft_layers or "all"),
                eta_length_feature=bool(eta_length_feature),
                eta_split_stops_min=float(eta_split_stops_min or 0.0),
                eta_stop_radius_m=float(eta_stop_radius_m))
@@ -812,7 +850,7 @@ def run(datasets=("tdrive", "porto", "roma", "ais", "geolife"), paths=None,
            "protocol": {k: cfg[k] for k in ("frame_origin", "early_stopping",
                                             "stop_val_frac", "min_steps",
                                             "ft_shrink", "ft_noise", "calib_n",
-                                            "eta_max_min", "multi_source",
+                                            "eta_max_min", "multi_source", "ft_layers",
                                             "eta_length_feature",
                                             "eta_split_stops_min")},
            "geo_step_scale": base_hp["encoders"].get("geo_step_scale", "median"),
